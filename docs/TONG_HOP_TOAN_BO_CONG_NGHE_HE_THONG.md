@@ -177,9 +177,9 @@ Phân hệ Backend được xây dựng bằng Java Spring Boot doanh nghiệp, 
 #### 5. Neo4j 5.x Community (Cơ sở dữ liệu Đồ thị - Graph Database)
 - **Cơ chế lưu trữ:** Đồ thị thuộc tính có nhãn (Labeled Property Graph - LPG), quan hệ (Relationship) được lưu trực tiếp dưới dạng con trỏ bộ nhớ (Index-free Adjacency).
 - **Trách nhiệm trong hệ thống:**
-  - Lưu trữ đồ thị chuỗi cung ứng: `(Producer)-[:HARVESTS]->(Batch)-[:TRANSPORTED_BY]->(Vehicle)-[:DELIVERED_TO]->(Supermarket)-[:HAS_SECTION]->(Shelf)`.
+  - Lưu trữ đồ thị chuỗi cung ứng: `(Producer)-[:HARVESTS]->(Batch)-[:TRANSPORTED_BY]->(Vehicle)-[:DELIVERED_TO]->(Supermarket)`.
   - Thực thi truy vấn Cypher đệ quy truy vết ngược nguồn gốc Farm-to-Fork.
-  - Kích hoạt lệnh Thu hồi khẩn cấp (*Emergency Recall*) đa tầng: Tìm ra tất cả siêu thị và quầy kệ đang bày bán sản phẩm lỗi chỉ trong vòng **0.02 giây**, vượt trội hoàn toàn so với việc JOIN đệ quy hàng chục bảng SQL truyền thống.
+  - Kích hoạt lệnh Thu hồi khẩn cấp (*Emergency Recall*) đa tầng: Tìm ra tất cả siêu thị đang lưu trữ sản phẩm lỗi chỉ trong vòng **0.02 giây**, vượt trội hoàn toàn so với việc JOIN đệ quy hàng chục bảng SQL truyền thống.
 - **Cổng kết nối:** `7474` (HTTP Web GUI Browser) & `7687` (Bolt Protocol).
 
 ---
@@ -272,9 +272,8 @@ Bảng đối chiếu cho thấy từng nhóm người dùng trong thực tế s
 | **2. Nhà Cung Cấp (Nông trại, Tàu cá, Trại chăn nuôi)** | React Web Supplier Portal (Dynamic Form) | Blockchain Service (SHA-256 Hash, Merkle Tree, RSA Key) | **MongoDB** (`food_batches` đa hình, `blockchain_ledger`), **Neo4j** (Node Nguồn) | In mã tem QR kép dán lên thùng bảo quản |
 | **3. Kiểm định viên (QC Inspector)** | Mobile Web / Tablet Inbound Gate Scanner | TTI Dynamic Quality Engine (Arrhenius Algorithm) | **Cassandra** (Đọc 72h vi khí hậu), **MongoDB** (Ký Block QC Pass) | Đối soát biểu đồ chuỗi lạnh độc lập |
 | **4. Tài xế Xe lạnh (Driver / Logistics)** | Màn hình Cabin OLED & Mobile Web Leaflet Map | MQTT Ingestion Listener, Downlink Actuator Service | **Redis** (Live Cache), **Cassandra** (Time-series) | Màn hình OLED SSD1306, Còi Buzzer, Đèn LED, Rơ-le kích hoạt lốc lạnh |
-| **5. Nhân viên Quầy Kệ (Shelf Operator)** | Mobile PWA Handheld Scanner | FEFO Shelf Recommendation Service | **MongoDB** (TTI Score), **Neo4j** (Gán Node `ShelfSection`) | Quét kiểm tra độ tươi, xếp hàng lên quầy chuyên dụng |
-| **6. Thu ngân (Cashier / POS)** | Web POS Terminal (Quét mã vạch cực nhanh) | POS Checkout Service, Redlock Anti-Fraud Engine | **MySQL** (`order_items`), **Redis** (Redlock POS & Key Status), **MongoDB** (Block Bán) | Vô hiệu hóa tem (`SOLD`), hú còi nếu phát hiện tem tái sử dụng |
-| **7. Người tiêu dùng (Consumer)** | Public Web Portal (Mobile Camera Scan) | Public Provenance Query API | **MongoDB** (Thông tin nguồn gốc), **Cassandra** (Biểu đồ chuỗi lạnh), **Blockchain** | Quét QR xem minh bạch 100% từ Nông trại đến Bàn ăn |
+| **5. Thu ngân (Cashier / POS)** | Web POS Terminal (Quét mã vạch cực nhanh) | POS Checkout Service, Redlock Anti-Fraud Engine | **MySQL** (`order_items`), **Redis** (Redlock POS & Key Status), **MongoDB** (Block Bán) | Vô hiệu hóa tem (`SOLD`), hú còi nếu phát hiện tem tái sử dụng |
+| **6. Người tiêu dùng (Consumer)** | Public Web Portal (Mobile Camera Scan) | Public Provenance Query API | **MongoDB** (Thông tin nguồn gốc), **Cassandra** (Biểu đồ chuỗi lạnh), **Blockchain** | Quét QR xem minh bạch 100% từ Nông trại đến Bàn ăn |
 
 ---
 

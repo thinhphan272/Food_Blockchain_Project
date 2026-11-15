@@ -247,7 +247,7 @@ Trước khi gõ lệnh `git commit` và tạo Pull Request, thành viên phụ 
 | **TASK-03** | Khởi tạo React Vite + Tailwind | Chạy `npm run dev` tại thư mục `frontend/` | Mở `http://localhost:3000` | Trang hiển thị mượt mà trong 1 giây, các style màu Tailwind hiển thị đúng, console không có lỗi đỏ | Không có cảnh báo hay lỗi cú pháp |
 | **TASK-07** | Responsive Layout Navbar/Sidebar | Co giãn cửa sổ trình duyệt từ Desktop về Mobile | Thu nhỏ chiều rộng màn hình xuống dưới 768px | Menu Sidebar tự động thu gọn thành nút bấm Menu Hamburger, giao diện hiển thị chuẩn mobile | Thân thiện trên cả PC và Điện thoại |
 | **TASK-14** | Component Biểu đồ Chart.js Real-time | Mở trang Giám sát Vi khí hậu | Quan sát biểu đồ nhiệt độ | Đường cong biểu đồ tự động dịch chuyển thêm điểm mới sau mỗi 5 giây, trục tung tự co giãn | Biểu đồ cuộn sóng không bị giật lag |
-| **TASK-15** | Màn hình Tạo Lô Hàng Đa Hình | Vào trang `/supplier/create-batch` | Chọn Dropdown 6 ngành hàng: "Rau củ quả" rồi đổi sang "Thủy hải sản" | Form tự động đổi các ô nhập liệu: Rau quả thì hiện ô "Độ ngọt Brix / Thuốc BVTV", Hải sản thì hiện ô "Tàu cá / Vùng biển FAO" | Giao diện đa hình thích ứng chuẩn |
+| **TASK-15** | Màn hình Tạo Lô Hàng Đa Hình | Vào trang `/supplier/create-batch` | Chọn Dropdown 5 ngành hàng: "Rau củ quả" rồi đổi sang "Thủy hải sản" | Form tự động đổi các ô nhập liệu: Rau quả thì hiện ô "Độ ngọt Brix / Thuốc BVTV", Hải sản thì hiện ô "Mã ao nuôi / Kháng sinh cách ly" | Giao diện đa hình thích ứng chuẩn |
 | **TASK-18** | Sinh Ma Trận Tem QR Kép Vector | Vào trang in tem, nhập số lượng 5 khay | Bấm nút "Tạo Tem & In Mã" | Màn hình render 1 mã Batch QR to và 5 mã Item QR nhỏ có viền cắt và mã vạch sắc nét | Quét thử bằng camera điện thoại đọc đúng chuỗi |
 | **TASK-22** | Bản đồ GPS Leaflet Giám sát Xe | Vào trang Điều phối Logistics | Xem khu vực bản đồ OpenStreetMap | Hiển thị bản đồ Việt Nam, có biểu tượng xe tải xanh lá tại tọa độ xe đang chạy, bấm vào hiện Popup thông tin | Bản đồ zoom in/out mượt mà |
 | **TASK-23** | Màn hình Cổng QC Đối Soát 72h | Vào trang `/qc/inbound-audit` | Nhập mã lô hoặc bấm nút quét QR giả lập | Màn hình hiện biểu đồ 72h, bảng chỉ số TTI (99.1%), nút bấm "Ký Duyệt Tiếp Nhận" bật sáng | Kiểm định viên xem rõ bằng chứng vi khí hậu |
@@ -333,14 +333,13 @@ except KeyboardInterrupt:
 Dev 2 tạo file này để cung cấp dữ liệu giả cho toàn bộ màn hình React khi Backend chưa chạy:
 
 ```javascript
-// Dữ liệu mẫu chuẩn khớp 100% với 6 ngành hàng trong MySQL storage_profiles
+// Dữ liệu mẫu chuẩn khớp 100% với 5 ngành hàng trong MySQL storage_profiles
 export const mockProfiles = [
   { categoryCode: "VEG_FRUIT", categoryName: "Rau Củ Quả & Trái Cây Tươi", minTemp: 8.0, maxTemp: 12.0, maxGas: 30.0, gasType: "C2H4" },
   { categoryCode: "CHILLED_MEAT", categoryName: "Thịt Tươi Sống Mát", minTemp: 0.0, maxTemp: 4.0, maxGas: 40.0, gasType: "NH3" },
   { categoryCode: "FRESH_SEAFOOD", categoryName: "Thủy Hải Sản Tươi Ướp Đá", minTemp: 0.0, maxTemp: 2.0, maxGas: 25.0, gasType: "TMA" },
   { categoryCode: "DAIRY", categoryName: "Sữa Tươi & Bơ Sữa Thanh Trùng", minTemp: 2.0, maxTemp: 6.0, maxGas: 0.0, gasType: "NONE" },
-  { categoryCode: "DEEP_FROZEN", categoryName: "Thực Phẩm Đông Lạnh Sâu", minTemp: -30.0, maxTemp: -18.0, maxGas: 0.0, gasType: "NONE" },
-  { categoryCode: "DELI_HOT", categoryName: "Thực Phẩm Nóng Chế Biến Sẵn", minTemp: 60.0, maxTemp: 85.0, maxGas: 0.0, gasType: "NONE" }
+  { categoryCode: "DEEP_FROZEN", categoryName: "Thực Phẩm Đông Lạnh Sâu", minTemp: -30.0, maxTemp: -18.0, maxGas: 0.0, gasType: "NONE" }
 ];
 
 export const mockBatchResponse = {
