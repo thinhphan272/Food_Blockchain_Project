@@ -2,7 +2,7 @@
 ## SỰ KẾT HỢP ĐỘT PHÁ GIỮA BLOCKCHAIN + INTERNET OF THINGS (IOT) + POLYGLOT NOSQL
 > **Mã tài liệu:** MASTER-ARCH-SUPERMARKET-MULTI-CATEGORY-2026  
 > **Dự án:** Hệ thống Quản trị & Truy xuất Nguồn gốc Thực phẩm Đa Ngành Hàng Siêu thị Chuỗi Lạnh Đa Nhiệt Độ (Multi-Zone Cold Chain Farm-to-Fork)  
-> **Phạm vi ngành hàng:** Thịt tươi sống mát | Thủy hải sản tươi/ướp đá | Rau củ quả & Trái cây | Bơ sữa thanh trùng | Thực phẩm đông lạnh sâu (5 phân hệ chuỗi lạnh chuyên biệt)  
+> **Phạm vi ngành hàng:** Thịt tươi sống mát | Thủy hải sản tươi/ướp đá | Rau củ quả & Trái cây | Bơ sữa thanh trùng | Thực phẩm đông lạnh sâu | Chế biến sẵn Deli (6 phân hệ chuỗi lạnh chuyên biệt)  
 > **Ngôn ngữ & Nền tảng:** Frontend React (Vite) | Backend Java (Spring Boot 3.x) | IoT Simulation (PlatformIO + Wokwi ESP32) | Docker Compose  
 > **Hệ cơ sở dữ liệu:** Polyglot Persistence (MySQL 8.0 + MongoDB 6.0 + Redis 7.0 + Apache Cassandra 4.1 + Neo4j 5.x)
 
@@ -12,7 +12,7 @@
 
 1. [PHẦN 1: BỐI CẢNH SIÊU THỊ ĐA NGÀNH HÀNG & MỤC TIÊU HỆ THỐNG](#phần-1-bối-cảnh-siêu-thị-đa-ngành-hàng--mục-tiêu-hệ-thống)
    - 1.1. Thực tế bài toán Siêu thị Đa Ngành Hàng Thực Phẩm (Multi-Category Challenge)
-   - 1.2. Phân loại 5 nhóm thực phẩm siêu thị chuỗi lạnh & Đặc thù bảo quản vi khí hậu
+   - 1.2. Phân loại 6 nhóm thực phẩm siêu thị chuỗi lạnh & Đặc thù bảo quản vi khí hậu
    - 1.3. Tính chất Blockchain trong hệ thống đa ngành hàng (Ledger bất biến & Smart Contract đa quy chuẩn)
    - 1.4. Tính chất Internet of Things (IoT) đa kênh (Multi-Zone Telemetry & Phản xạ cưỡng bức linh hoạt)
 2. [PHẦN 2: KIẾN TRÚC TỔNG THỂ HỆ THỐNG 5 TẦNG PHÂN TÁCH](#phần-2-kiến-trúc-tổng-thể-hệ-thống-5-tầng-phân-tách)
@@ -29,14 +29,14 @@
    - 4.3. Cấu hình `platformio.ini` & `wokwi.toml`
    - 4.4. Mã nguồn Firmware ESP32 C++ đa chế độ bảo quản (`src/main.cpp`)
 5. [PHẦN 5: TÁC NHÂN NGƯỜI DÙNG & MA TRẬN PHÂN QUYỀN ĐA NỀN TẢNG](#phần-5-tác-nhân-người-dùng--ma-trận-phân-quyền-đa-nền-tảng)
-   - 5.1. Danh sách 4 nhóm tác nhân thực tế trong chuỗi cung ứng đa sản phẩm
-   - 5.2. Ma trận phân quyền theo nền tảng (Web Admin, Web NCC, Xe Lạnh, Public)
+   - 5.1. Danh sách 8 nhóm tác nhân thực tế trong chuỗi cung ứng đa sản phẩm
+   - 5.2. Ma trận phân quyền theo nền tảng (Web Admin, Web NCC, Mobile QC, POS, Public)
 6. [PHẦN 6: ĐẶC TẢ CHI TIẾT TỪNG NÚT BẤM & TƯƠNG TÁC 5 DATABASE THEO VÒNG ĐỜI](#phần-6-đặc-tả-chi-tiết-từng-nút-bấm--tương-tác-5-database-theo-vòng-đời)
-   - 6.1. Giai đoạn 1: Khởi tạo lô hàng & Đúc Genesis Block (Nông trại / Vùng nuôi / Nhà máy)
+   - 6.1. Giai đoạn 1: Khởi tạo lô hàng & Đúc Genesis Block (Nông trại / Tàu cá / Nhà máy)
    - 6.2. Giai đoạn 2: Đóng gói dán tem kép & Nạp Profile bảo quản vào IoT Node
    - 6.3. Giai đoạn 3: Vận chuyển xe lạnh đa khoang & Giám sát Telemetry thời gian thực
    - 6.4. Giai đoạn 4: Cổng tiếp nhận QC Siêu thị kiểm định & Ký duyệt Block giao hàng
-   - 6.5. Giai đoạn 5: Bán hàng hủy tem tại POS
+   - 6.5. Giai đoạn 5: Nhập quầy kệ chuyên dụng theo FEFO/TTI & Bán hàng hủy tem tại POS
    - 6.6. Giai đoạn 6: Người tiêu dùng quét QR minh bạch & Thu hồi khẩn cấp đồ thị Neo4j
 7. [PHẦN 7: THIẾT KẾ CƠ SỞ DỮ LIỆU ĐA MÔ HÌNH (POLYGLOT NOSQL SCHEMA CHO ĐA NGÀNH HÀNG)](#phần-7-thiết-kế-cơ-sở-dữ-liệu-đa-mô-hình-polyglot-nosql-schema-cho-đa-ngành-hàng)
    - 7.1. MySQL 8.0: Quản trị RBAC, Danh mục & Bảng Storage Profiles đa quy chuẩn
@@ -66,7 +66,7 @@ Do đó, **hệ thống truy xuất nguồn gốc không thể hard-code các ch
 
 ---
 
-### 1.2. Phân loại 5 nhóm thực phẩm siêu thị chuỗi lạnh & Đặc thù bảo quản vi khí hậu
+### 1.2. Phân loại 6 nhóm thực phẩm siêu thị chuỗi lạnh & Đặc thù bảo quản vi khí hậu
 
 | STT | Nhóm thực phẩm siêu thị | Ví dụ sản phẩm | Dải nhiệt độ bảo quản chuẩn | Độ ẩm tối ưu (RH) | Khí sinh học chỉ thị ôi thiu / lão hóa | Rủi ro cốt lõi cần giám sát |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
@@ -75,13 +75,14 @@ Do đó, **hệ thống truy xuất nguồn gốc không thể hard-code các ch
 | **3** | **Rau củ quả tươi (Fresh Produce)** | Xà lách thủy canh, Cà chua, Dâu tây, Táo | **$8^\circ\text{C} \ đến \ 12^\circ\text{C}$** | $85\% - 95\%$ | Khí Ethylene ($C_2H_4$), Khí $CO_2$ hô hấp | **Tổn thương lạnh** nếu $< 5^\circ\text{C}$, héo úa do Ethylene làm chín ép |
 | **4** | **Sữa & Chế phẩm bơ sữa (Dairy Products)** | Sữa tươi thanh trùng, Phô mai, Sữa chua | **$2^\circ\text{C} \ đến \ 6^\circ\text{C}$** | $60\% - 70\%$ | Axit lactic lên men chua | **Cấm đông đá** (tách béo/kết tủa), nhạy cảm với ánh sáng biến tính |
 | **5** | **Đông lạnh sâu (Deep Frozen Foods)** | Kem, Hải sản cấp đông, Viên thả lẩu | **$\le -18^\circ\text{C}$** | Kiểm soát tuyết | Nồng độ ẩm đóng băng lại | Chu kỳ tan đông - tái đông (*Freeze-Thaw*) làm biến chất vi sinh |
+| **6** | **Ăn liền trong ngày (Ready-to-Eat / Deli)** | Gà quay, Cơm hộp, Bánh mì kẹp, Salad | **Giữ nóng $\ge 60^\circ\text{C}$** hoặc mát $2-4^\circ\text{C}$ | Phù hợp món | Chỉ số vi sinh vật hiếu khí | Ngộ độc do vi khuẩn sinh độc tố phát triển trong "vùng nguy hiểm" ($5-60^\circ\text{C}$) |
 
 ---
 
 ### 1.3. Tính chất Blockchain trong hệ thống đa ngành hàng
 - **Ledger Khối Đa Nguồn (Multi-Source Provenance Ledger):** Hệ thống tích hợp dữ liệu từ nhiều nguồn xuất xứ khác nhau vào chung một Blockchain:
   - Nông trại trồng rau $\rightarrow$ Khối Gieo trồng, Phun thuốc BVTV, Ngày cách ly (PHI), Thu hoạch.
-  - Cơ sở nuôi thủy sản $\rightarrow$ Khối Mã vùng nuôi, Ao nuôi, Nhật ký thức ăn & Kháng sinh, Ngày thu hoạch.
+  - Vựa hải sản / Tàu đánh bắt $\rightarrow$ Khối Vùng biển FAO, Số hiệu tàu cá, Cập cảng, Kiểm định Formol.
   - Trang trại chăn nuôi $\rightarrow$ Khối Giống vật nuôi, Tiêm vaccine, Kiểm dịch thú y, Giết mổ mát.
   - Nhà máy chế biến sữa $\rightarrow$ Khối Tiệt trùng UHT / Thanh trùng Pasteur, Kiểm định béo, Đóng hộp.
 - **Smart Contract Kiểm duyệt Vi khí hậu Đa Quy chuẩn (Dynamic Multi-Standard Smart Contract):**
@@ -97,7 +98,7 @@ Do đó, **hệ thống truy xuất nguồn gốc không thể hard-code các ch
   - Thiết bị vi điều khiển ESP32 trong xe lạnh hoặc khoang bảo quản nhận cấu hình động từ Backend thông qua tin nhắn MQTT `config`.
   - Khi xe nhận vận chuyển nhóm hàng nào, thiết bị chuyển đổi chế độ giám sát vi khí hậu tương ứng (OLED hiển thị tên ngành hàng, đổi ngưỡng cảnh báo nhiệt và đổi đơn vị đo của biến trở cảm biến khí).
 - **Mô phỏng 100% khả thi trên Wokwi:**
-  - `wokwi-dht22`: Đo dải nhiệt từ $-40^\circ\text{C}$ đến $+80^\circ\text{C}$ (bao quát cả dải đông lạnh sâu $-18^\circ\text{C}$, dải mát $0-4^\circ\text{C}$, và dải rau quả $8-12^\circ\text{C}$).
+  - `wokwi-dht22`: Đo dải nhiệt từ $-40^\circ\text{C}$ đến $+80^\circ\text{C}$ (bao quát cả dải đông lạnh sâu $-18^\circ\text{C}$, dải mát $0-4^\circ\text{C}$, dải rau quả $8-12^\circ\text{C}$, và dải giữ nóng Deli $60^\circ\text{C}$).
   - `wokwi-potentiometer` (Biến trở khí gas): Linh hoạt đại diện cho nồng độ Amoniac $NH_3$ (thịt), Trimethylamine TMA (cá), hoặc Khí Ethylene $C_2H_4$ (hoa quả chín dập).
   - `wokwi-slide-switch`: Giả lập công tắc cửa khoang bảo quản hoặc niêm phong kẹp chì.
   - `wokwi-relay-module`: Điều khiển lốc lạnh phụ hoặc quạt thông gió thổi khí Ethylene cưỡng bức.
@@ -115,8 +116,8 @@ Do đó, **hệ thống truy xuất nguồn gốc không thể hard-code các ch
 │   [Web Đa Nhà Cung Cấp]  [Web Điều Phối Logistics] [Cổng QC Nhận Hàng] [POS Siêu Thị] │
 │   (Rau, Thịt, Cá, Sữa)   (Xe Lạnh Đa Nhiệt Độ)     (Đối soát TTI 72h)   (Bán & Hủy Tem)│
 │                                                                                        │
-│   [Web Quản Trị Admin]                            [Public Tra Cứu Người Tiêu Dùng]    │
-│   (Quản lý Profile/RBAC)                          (Xem hành trình & Đồ thị vi khí hậu)│
+│   [Web Quản Trị Admin]   [Mobile PWA Quầy Kệ FEFO] [Public Tra Cứu Người Tiêu Dùng]    │
+│   (Quản lý Profile/RBAC) (Phân khu Rau/Thịt/Đông)  (Xem hành trình & Đồ thị vi khí hậu)│
 └───────────────────────────────────────────┬────────────────────────────────────────────┘
                                             │ HTTP REST / STOMP WebSocket
 ┌───────────────────────────────────────────▼────────────────────────────────────────────┐
@@ -184,7 +185,7 @@ Trái tim của việc đồng bộ hệ thống cho siêu thị đa sản phẩ
 2. **Luồng Sổ cái Blockchain Đa hình:**
    - Dữ liệu thu hoạch rau, bắt cá, mổ thịt, thanh trùng sữa được chuẩn hóa thành Document JSON.
    - Tính toán hàm băm SHA-256 + Ký số điện tử $\rightarrow$ Ghi vào **MongoDB** `blockchain_ledger`.
-   - Tạo Node và Cạnh tương ứng trong **Neo4j** để liên kết từ Nông trại/Vùng nuôi đến đúng siêu thị tiếp nhận.
+   - Tạo Node và Cạnh tương ứng trong **Neo4j** để liên kết từ Nông trại/Tàu cá đến đúng quầy kệ siêu thị.
 
 ---
 
@@ -194,20 +195,22 @@ Trái tim của việc đồng bộ hệ thống cho siêu thị đa sản phẩ
 
 | Phân hệ | Công nghệ | Vai trò & Điểm nổi bật trong bài toán đa ngành hàng |
 | :--- | :--- | :--- |
-| **Frontend** | React 18 (Vite) + TailwindCSS | Giao diện hiện đại, tách biệt Dashboard theo ngành hàng (Thịt, Hải sản, Rau củ, Đông lạnh) |
+| **Frontend** | React 18 (Vite) + TailwindCSS | Giao diện hiện đại, tách biệt Dashboard theo 6 phân hệ chuỗi lạnh, hỗ trợ Dark/Light Theme |
 | | Chart.js & Recharts | Vẽ biểu đồ vi khí hậu đa trục (Trục trái: Nhiệt độ - Trục phải: Khí gas sinh học ppm) |
 | | Leaflet.js | Bản đồ số GPS giám sát các xe lạnh đa nhiệt độ trên đường vận chuyển về siêu thị |
 | | html5-qrcode | Quét mã Batch QR thùng hàng và Item QR khay thực phẩm qua camera điện thoại |
 | **Backend** | Java 17/21 + Spring Boot 3.2 | Khung ứng dụng doanh nghiệp xử lý đa luồng, mạnh mẽ, tin cậy cao |
-| | Spring Data Polyglot | Kết nối đồng thời 5 driver CSDL: JPA/Hibernate, MongoTemplate, RedisTemplate, CassandraTemplate, Neo4jClient |
-| | Eclipse Paho MQTT | Client tiếp nhận Telemetry và gửi cấu hình Profile OTA tới Node IoT Wokwi |
+| | Spring Security 6 + JWT | Bộ lọc `JwtAuthenticationFilter` phân quyền RBAC 8 nhóm tác nhân, mã hóa mật khẩu BCrypt |
+| | ECDSA Digital Signature | Chữ ký số Bất đối xứng chuẩn NIST P-256 (`SHA256withECDSA`) bảo vệ tính toàn vẹn Sổ cái |
+| | Spring Data Polyglot | Kết nối đồng thời 5 CSDL: MySQL (JPA), MongoDB, Redis (RESP/Template), Cassandra, Neo4j |
+| | Eclipse Paho MQTT & WebSocket | Client tiếp nhận Telemetry/OTA và WebSocket STOMP (`/ws-smartchain`) phát realtime tới UI |
 | | Dynamic TTI Engine | Thuật toán động học Arrhenius tính toán tuổi thọ suy giảm riêng cho từng nhóm thực phẩm |
 | **NoSQL DBs** | MySQL 8.0 | ACID RDBMS quản lý Users, Roles (RBAC), Bảng danh mục và Hồ sơ `storage_profiles` |
 | | MongoDB 6.0 | Document Store chứa hồ sơ đa hình (Polymorphic Batches) và Sổ cái khối Blockchain |
-| | Redis 7.0 | In-memory Cache, Khóa phân tán Redlock chống bán trùng tem POS, Sorted Set chấm rủi ro |
-| | Cassandra 4.1 | Wide-Column tối ưu hóa ghi Big Data hàng triệu bản ghi Telemetry không bị trễ |
-| | Neo4j 5.x | Graph Database lưu đồ thị phân phối đa tầng và hỗ trợ thu hồi khẩn cấp siêu nhanh |
-| **Mô phỏng IoT** | PlatformIO + Wokwi | Mô phỏng vi điều khiển ESP32 nạp Firmware đa chế độ kiểm tra |
+| | Redis 7.0 | In-memory Cache, Khóa phân tán Redlock chống bán trùng tem POS, Sorted Set FEFO & Rủi ro |
+| | Cassandra 4.1 | Wide-Column tối ưu hóa ghi Big Data hàng triệu bản ghi Telemetry kèm tọa độ GPS |
+| | Neo4j 5.x | Graph Database lưu đồ thị phân phối đa tầng và hỗ trợ thu hồi khẩn cấp 0.02s |
+| **Mô phỏng IoT** | PlatformIO + Wokwi | Mô phỏng vi điều khiển ESP32 nạp Firmware đa chế độ kiểm tra và phản xạ rơ-le |
 
 ---
 
@@ -235,10 +238,10 @@ services:
       - ./docker/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf
       - mosquitto_data:/mosquitto/data
     healthcheck:
-      test: ["CMD-SHELL", "timeout 2 mosquitto_sub -t '$$SYS/#' -C 1 || exit 0"]
+      test: ["CMD-SHELL", "mosquitto_sub -t '$$SYS/#' -C 1 -i healthcheck -W 3 || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 5
 
   # 2. Relational Database: MySQL 8.0 (ACID & Storage Profiles)
   mysql:
@@ -254,7 +257,7 @@ services:
       - "3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "superuser", "-psuperpassword"]
       interval: 10s
@@ -314,11 +317,10 @@ services:
       - cassandra_data:/var/lib/cassandra
       - ./docker/cassandra/init.cql:/var/lib/cassandra/init.cql:ro
     healthcheck:
-      test: ["CMD-SHELL", "cqlsh -e 'describe cluster' || exit 1"]
+      test: ["CMD-SHELL", "cqlsh -e 'describe keyspaces' || exit 1"]
       interval: 15s
       timeout: 10s
-      retries: 8
-      start_period: 30s
+      retries: 10
 
   # 6. Graph Database: Neo4j 5.x (Supply Chain Graph & Fast Recall)
   neo4j:
@@ -405,19 +407,19 @@ services:
       mosquitto:
         condition: service_healthy
     environment:
-      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/supermarket_db?useSSL=false&allowPublicKeyRetrieval=true
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/supermarket_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
       SPRING_DATASOURCE_USERNAME: superuser
       SPRING_DATASOURCE_PASSWORD: superpassword
       SPRING_DATA_MONGODB_URI: mongodb://mongoadmin:mongopassword@mongodb:27017/supermarket_mongo?authSource=admin
-      SPRING_REDIS_HOST: redis
-      SPRING_REDIS_PORT: 6379
-      SPRING_REDIS_PASSWORD: redispassword
-      SPRING_CASSANDRA_CONTACT_POINTS: cassandra
-      SPRING_CASSANDRA_PORT: 9042
-      SPRING_CASSANDRA_KEYSPACE_NAME: supermarket_telemetry_ks
-      SPRING_NEO4J_URI: bolt://neo4j:7687
-      SPRING_NEO4J_AUTHENTICATION_USERNAME: neo4j
-      SPRING_NEO4J_AUTHENTICATION_PASSWORD: neo4jpassword
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
+      SPRING_DATA_REDIS_PASSWORD: redispassword
+      CASSANDRA_HOST: cassandra
+      CASSANDRA_PORT: 9042
+      CASSANDRA_KEYSPACE: supermarket_telemetry_ks
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: neo4jpassword
       MQTT_BROKER_URL: tcp://mosquitto:1883
     ports:
       - "8080:8080"
@@ -461,11 +463,11 @@ services:
 | Linh kiện Wokwi | Chân kết nối ESP32 | Chức năng trong kịch bản Đa Ngành Hàng Siêu Thị |
 | :--- | :--- | :--- |
 | `wokwi-esp32-devkit-v1` | Trung tâm điều khiển | Thu thập tín hiệu, chạy máy trạng thái, cập nhật Profile OTA qua MQTT, xuất OLED |
-| `wokwi-dht22` | **GPIO 15** (Data) | Đo nhiệt độ đa dải (Đông lạnh $\le -18^\circ\text{C}$, Mát $0-4^\circ\text{C}$, Rau quả $8-12^\circ\text{C}$) |
+| `wokwi-dht22` | **GPIO 15** (Data) | Đo nhiệt độ đa dải (Đông lạnh $\le -18^\circ\text{C}$, Mát $0-4^\circ\text{C}$, Rau quả $8-12^\circ\text{C}$, Giữ nóng $\ge 60^\circ\text{C}$) |
 | `wokwi-potentiometer` (1) | **ADC 34 (GPIO 34)** | **Cảm biến Khí sinh học đa năng:** Đo $NH_3$ (thịt), Đo Trimethylamine TMA (thủy hải sản), Đo Ethylene $C_2H_4$ (trái cây) |
 | `wokwi-potentiometer` (2) | **ADC 35 (GPIO 35)** | **Cảm biến Khối lượng Loadcell:** Giám sát trọng lượng giỏ rau / thùng cá / khay thịt chống rút ruột |
 | `wokwi-slide-switch` | **GPIO 13** | Công tắc cửa thùng xe lạnh hoặc niêm phong kẹp chì khoang bảo quản |
-| `wokwi-ssd1306` | **GPIO 21 (SDA), GPIO 22 (SCL)** | Màn hình OLED hiển thị: Category đang chọn, Tên sản phẩm, Nhiệt độ, Khí gas, Trạng thái an toàn |
+| `board-ssd1306` | **GPIO 21 (SDA), GPIO 22 (SCL)** | Màn hình OLED I2C hiển thị: Category đang chọn, Tên sản phẩm, Nhiệt độ, Khí gas, Trạng thái an toàn |
 | `wokwi-led` (Màu Đỏ) | **GPIO 2** | Nhấp nháy cảnh báo vi phạm vi khí hậu theo chuẩn của ngành hàng đang chạy |
 | `wokwi-led` (Màu Xanh) | **GPIO 4** | Sáng liên tục báo hiệu hệ thống an toàn và đã kết nối MQTT Mosquitto |
 | `wokwi-buzzer` | **GPIO 12** | Còi báo động âm thanh khi nhiệt độ vượt khỏi vùng sinh thái an toàn |
@@ -482,50 +484,110 @@ Người dùng chỉ cần tạo file `diagram.json` trong thư mục dự án f
   "author": "Supermarket IoT Multi-Category Team",
   "editor": "wokwi",
   "parts": [
-    { "type": "wokwi-esp32-devkit-v1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
-    { "type": "wokwi-dht22", "id": "dht", "top": -120, "left": -100, "attrs": { "temperature": "9.5", "humidity": "90" } },
-    { "type": "wokwi-potentiometer", "id": "pot_gas", "top": -120, "left": 80, "attrs": { "label": "Bio-Gas (NH3/TMA/C2H4)" } },
-    { "type": "wokwi-potentiometer", "id": "pot_weight", "top": -120, "left": 220, "attrs": { "label": "Weight Loadcell" } },
-    { "type": "wokwi-slide-switch", "id": "sw_door", "top": 180, "left": -120, "attrs": { "label": "Door/Seal Switch" } },
-    { "type": "wokwi-ssd1306", "id": "oled", "top": 150, "left": 50, "attrs": {} },
-    { "type": "wokwi-led", "id": "led_red", "top": -50, "left": -180, "attrs": { "color": "red" } },
-    { "type": "wokwi-led", "id": "led_green", "top": -10, "left": -180, "attrs": { "color": "green" } },
-    { "type": "wokwi-buzzer", "id": "buzzer", "top": 60, "left": -180, "attrs": {} },
-    { "type": "wokwi-relay-module", "id": "relay", "top": -80, "left": 340, "attrs": {} }
+    {
+      "type": "wokwi-esp32-devkit-v1",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-dht22",
+      "id": "dht",
+      "top": -140,
+      "left": -120,
+      "attrs": { "temperature": "9.5", "humidity": "90" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "pot_gas",
+      "top": -140,
+      "left": 30,
+      "attrs": { "label": "Bio-Gas (NH3/TMA/C2H4)" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "pot_weight",
+      "top": -140,
+      "left": 160,
+      "attrs": { "label": "Weight Loadcell" }
+    },
+    {
+      "type": "wokwi-relay-module",
+      "id": "relay",
+      "top": 40,
+      "left": 260,
+      "attrs": { "label": "Cooling Relay" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_red",
+      "top": -60,
+      "left": -240,
+      "attrs": { "color": "red", "label": "Alert LED" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_green",
+      "top": 0,
+      "left": -240,
+      "attrs": { "color": "green", "label": "Safe LED" }
+    },
+    {
+      "type": "wokwi-buzzer",
+      "id": "buzzer",
+      "top": 70,
+      "left": -240,
+      "attrs": { "label": "Alarm Buzzer" }
+    },
+    {
+      "type": "wokwi-slide-switch",
+      "id": "sw_door",
+      "top": 170,
+      "left": -240,
+      "attrs": { "label": "Door Switch" }
+    },
+    {
+      "type": "board-ssd1306",
+      "id": "oled",
+      "top": 240,
+      "left": -20,
+      "attrs": { "i2cAddress": "0x3c" }
+    }
   ],
   "connections": [
-    [ "esp:GND.1", "dht:GND", "black", [ "v0" ] ],
     [ "esp:3V3", "dht:VCC", "red", [ "v0" ] ],
+    [ "esp:GND.1", "dht:GND", "black", [ "v0" ] ],
     [ "esp:15", "dht:SDA", "orange", [ "v0" ] ],
 
-    [ "esp:GND.1", "pot_gas:GND", "black", [ "v0" ] ],
     [ "esp:3V3", "pot_gas:VCC", "red", [ "v0" ] ],
+    [ "esp:GND.1", "pot_gas:GND", "black", [ "v0" ] ],
     [ "esp:34", "pot_gas:SIG", "purple", [ "v0" ] ],
 
-    [ "esp:GND.1", "pot_weight:GND", "black", [ "v0" ] ],
     [ "esp:3V3", "pot_weight:VCC", "red", [ "v0" ] ],
+    [ "esp:GND.1", "pot_weight:GND", "black", [ "v0" ] ],
     [ "esp:35", "pot_weight:SIG", "blue", [ "v0" ] ],
 
-    [ "esp:GND.1", "sw_door:1", "black", [ "v0" ] ],
-    [ "esp:13", "sw_door:2", "yellow", [ "v0" ] ],
-
-    [ "esp:GND.2", "oled:GND", "black", [ "v0" ] ],
-    [ "esp:3V3", "oled:VCC", "red", [ "v0" ] ],
-    [ "esp:22", "oled:SCL", "cyan", [ "v0" ] ],
-    [ "esp:21", "oled:SDA", "cyan", [ "v0" ] ],
-
+    [ "esp:2", "led_red:A", "coral", [ "v0" ] ],
     [ "esp:GND.1", "led_red:C", "black", [ "v0" ] ],
-    [ "esp:2", "led_red:A", "red", [ "v0" ] ],
 
-    [ "esp:GND.1", "led_green:C", "black", [ "v0" ] ],
     [ "esp:4", "led_green:A", "green", [ "v0" ] ],
+    [ "esp:GND.1", "led_green:C", "black", [ "v0" ] ],
 
-    [ "esp:GND.1", "buzzer:1", "black", [ "v0" ] ],
     [ "esp:12", "buzzer:2", "gray", [ "v0" ] ],
+    [ "esp:GND.1", "buzzer:1", "black", [ "v0" ] ],
 
-    [ "esp:GND.2", "relay:GND", "black", [ "v0" ] ],
+    [ "esp:13", "sw_door:2", "yellow", [ "v0" ] ],
+    [ "esp:GND.1", "sw_door:1", "black", [ "v0" ] ],
+
     [ "esp:5V", "relay:VCC", "red", [ "v0" ] ],
-    [ "esp:14", "relay:IN", "magenta", [ "v0" ] ]
+    [ "esp:GND.2", "relay:GND", "black", [ "v0" ] ],
+    [ "esp:14", "relay:IN", "magenta", [ "v0" ] ],
+
+    [ "esp:3V3", "oled:VCC", "red", [ "v0" ] ],
+    [ "esp:GND.2", "oled:GND", "black", [ "v0" ] ],
+    [ "esp:22", "oled:SCL", "cyan", [ "v0" ] ],
+    [ "esp:21", "oled:SDA", "dodgerblue", [ "v0" ] ]
   ],
   "dependencies": {}
 }
@@ -665,19 +727,32 @@ void callback(char* topic, byte* payload, unsigned int length) {
   for (int i = 0; i < length; i++) message += (char)payload[i];
   Serial.println("[MQTT Inbound] " + String(topic) + ": " + message);
 
-  StaticJsonDocument<300> doc;
+  StaticJsonDocument<512> doc;
   deserializeJson(doc, message);
 
   // 1. Cấu hình Profile OTA từ xa theo đơn hàng (Dynamic Rule Engine)
-  if (strcmp(topic, topicConfig) == 0) {
+  bool isConfigTopic = (strcmp(topic, topicConfig) == 0);
+  bool isSetProfileCmd = (doc.containsKey("command") && strcmp(doc["command"], "SET_PROFILE") == 0);
+
+  if (isConfigTopic || isSetProfileCmd) {
     if (doc.containsKey("category")) {
       applyNewProfile(doc["category"]);
+    } else if (doc.containsKey("category_code")) {
+      applyNewProfile(doc["category_code"]);
     }
     // Ghi đè thông số động nếu Backend cung cấp trong payload cấu hình
     if (doc.containsKey("minTemp")) currentProfile.minTemp = doc["minTemp"].as<float>();
+    else if (doc.containsKey("min_temp")) currentProfile.minTemp = doc["min_temp"].as<float>();
+
     if (doc.containsKey("maxTemp")) currentProfile.maxTemp = doc["maxTemp"].as<float>();
+    else if (doc.containsKey("max_temp")) currentProfile.maxTemp = doc["max_temp"].as<float>();
+
     if (doc.containsKey("maxGas"))  currentProfile.maxGas  = doc["maxGas"].as<float>();
+    else if (doc.containsKey("max_gas"))  currentProfile.maxGas  = doc["max_gas"].as<float>();
+
     if (doc.containsKey("gasType")) strncpy(currentProfile.gasType, doc["gasType"], sizeof(currentProfile.gasType) - 1);
+    else if (doc.containsKey("gas_type")) strncpy(currentProfile.gasType, doc["gas_type"], sizeof(currentProfile.gasType) - 1);
+
     if (doc.containsKey("batch")) {
       batchCode = doc["batch"].as<String>();
       topicTelemetry = "smartchain/telemetry/" + batchCode;
@@ -689,16 +764,15 @@ void callback(char* topic, byte* payload, unsigned int length) {
       topicTelemetry = "smartchain/telemetry/" + batchCode;
     }
   }
+
   // 2. Lệnh chấp hành cưỡng bức rơ-le
-  if (doc.containsKey("action")) {
-    const char* act = doc["action"];
-    if (strcmp(act, "RELAY_ON") == 0) {
-      digitalWrite(PIN_RELAY, HIGH);
-      Serial.println("[ACTUATION] RELAY KICH HOAT (LAM MAT / XA ETHYLENE)!");
-    } else if (strcmp(act, "RELAY_OFF") == 0) {
-      digitalWrite(PIN_RELAY, LOW);
-      Serial.println("[ACTUATION] RELAY DA TAT.");
-    }
+  const char* act = doc.containsKey("action") ? doc["action"] : (doc.containsKey("command") ? doc["command"] : "");
+  if (strcmp(act, "RELAY_ON") == 0 || strcmp(act, "COOLING_ON") == 0) {
+    digitalWrite(PIN_RELAY, HIGH);
+    Serial.println("[ACTUATION] RELAY KICH HOAT (LAM MAT / XA ETHYLENE)!");
+  } else if (strcmp(act, "RELAY_OFF") == 0 || strcmp(act, "COOLING_OFF") == 0) {
+    digitalWrite(PIN_RELAY, LOW);
+    Serial.println("[ACTUATION] RELAY DA TAT.");
   }
 }
 
@@ -808,15 +882,22 @@ void loop() {
 
 ## PHẦN 5: TÁC NHÂN NGƯỜI DÙNG & MA TRẬN PHÂN QUYỀN ĐA NỀN TẢNG
 
-### 5.1. Danh sách 4 nhóm tác nhân thực tế trong chuỗi cung ứng đa sản phẩm
+### 5.1. Danh sách 8 nhóm tác nhân thực tế trong chuỗi cung ứng đa sản phẩm
 1. **Quản trị viên Hệ thống Siêu thị (Supermarket System Admin):** Cấu hình bảng Storage Profiles cho toàn bộ danh mục thực phẩm, cấp phát quyền RBAC, giám sát 5 CSDL NoSQL, kích hoạt lệnh Thu hồi khẩn cấp Cypher Graph toàn quốc.
 2. **Nhà Cung Cấp Đa Nguồn (Multi-Category Producers):**
    - *Hợp tác xã Rau củ quả:* Nhập nhật ký phân bón, thời gian cách ly thuốc BVTV (PHI), đúc Genesis Block.
-   - *Cơ sở nuôi trồng thủy sản:* Nhập mã vùng nuôi, số hiệu ao/bể nuôi, nhật ký thức ăn, thời gian cách ly kháng sinh, kiểm định tồn dư.
+   - *Đội tàu / Vựa hải sản:* Nhập nhật ký tọa độ vùng biển đánh bắt FAO, số hiệu tàu cá, kiểm dịch Formol.
    - *Trang trại gia súc/gia cầm:* Nhập nhật ký tiêm phòng vaccine, kiểm dịch thú y, giết mổ mát.
    - *Nhà máy chế biến sữa/đồ hộp:* Nhập số lô thanh trùng Pasteur/UHT, chỉ số vi sinh.
-3. **Đội ngũ Vận chuyển Xe lạnh Đa Nhiệt độ (Multi-Zone Logistics Dispatcher & Driver):** Tiếp nhận hàng, kích hoạt Node IoT tương ứng theo khoang (khoang đông, khoang rau, khoang thịt), xử lý khi có còi báo vi phạm nhiệt độ trên xe.
-4. **Người tiêu dùng cuối & Thanh tra Quản lý Thị trường (Consumers & Authorities):** Quét QR qua camera điện thoại xem toàn bộ chứng nhận, biểu đồ nhiệt độ hành trình và độ tươi ngon.
+3. **Chuyên viên Kiểm định Độc lập (QC / Food Safety Inspector):** Thực hiện xét nghiệm vi sinh, đo dư lượng hóa chất/kháng sinh, ký số phê duyệt Block Kiểm định.
+4. **Đội ngũ Vận chuyển Xe lạnh Đa Nhiệt độ (Multi-Zone Logistics Dispatcher & Driver):** Tiếp nhận hàng, kích hoạt Node IoT tương ứng theo khoang (khoang đông, khoang rau, khoang thịt), xử lý khi có còi báo vi phạm nhiệt độ trên xe.
+5. **Thủ kho Cổng tiếp nhận Siêu thị (Inbound Gatekeeper):** Quét Batch QR, đối chiếu đồ thị TTI 72 giờ từ Cassandra với Storage Profile của ngành hàng đó, ký duyệt nhận hàng hoặc từ chối lô hàng sốc nhiệt.
+6. **Nhân viên Quản lý Quầy Kệ Ngành hàng (Section Shelf Operators):**
+   - *Nhân viên Quầy Rau củ:* Phân loại, loại bỏ quả hỏng sinh Ethylene, xếp hàng theo độ tươi.
+   - *Nhân viên Quầy Thịt mát & Hải sản:* Kiểm tra đá vảy, theo dõi hạn dùng động TTI để xuất bán FEFO.
+   - *Nhân viên Quầy Đông lạnh:* Giám sát nhiệt độ tủ kem/tủ đông, phát hiện tuyết đóng dày.
+7. **Thu ngân Siêu thị (POS Cashier):** Quét mã tem Item QR khay thực phẩm, kích hoạt Redis Redlock, kiểm tra chống gian lận tem cũ, chuyển trạng thái `SOLD`.
+8. **Người tiêu dùng cuối & Thanh tra Quản lý Thị trường (Consumers & Authorities):** Quét QR qua camera điện thoại xem toàn bộ chứng nhận, biểu đồ nhiệt độ hành trình và độ tươi ngon.
 
 ---
 
@@ -826,8 +907,12 @@ void loop() {
 | :--- | :--- | :--- | :--- |
 | **Admin** | React Web Admin Portal | Cấu hình ngưỡng bảo quản mọi ngành hàng, quản lý RBAC, kích hoạt thu hồi khẩn cấp Neo4j | Toàn quyền (Super Admin) |
 | **Nhà cung cấp (Rau/Thịt/Cá/Sữa)** | React Web Supplier Portal | Chọn danh mục sản phẩm, điền form đặc thù theo ngành hàng, đúc Genesis Block, in tem kép | Write Mongo, Write MySQL |
+| **Kiểm định viên** | Mobile Web / Tablet | Quét QR, nhập kết quả test nhanh (Formol cá, Nitrate rau, Vi sinh thịt), ký số Block QC | Write Mongo, Read Cassandra |
 | **Tài xế xe lạnh** | Cabin OLED & Mobile Web | Xem trạng thái vi khí hậu khoang xe, nhận lệnh điều khiển rơ-le làm mát hoặc xả khí | Read Redis, Pub/Sub MQTT |
-| **Người tiêu dùng** | Public Web Portal | Quét QR xem minh bạch 100% từ Nông trại/Vùng nuôi đến Siêu thị kèm biểu đồ chuỗi lạnh | Read Only (Mongo, C*, Redis) |
+| **Thủ kho Siêu thị** | Mobile PWA Inbound Gate | Quét mã lô, hệ thống tự nạp Profile tương ứng để so sánh TTI, ký số Block Nhập kho | Write Mongo, Write Neo4j, Read C* |
+| **Nhân viên Quầy kệ** | Mobile PWA Handheld | Quét Item QR kiểm tra hạn dùng thực tế TTI, xếp hàng lên quầy chuyên dụng theo FEFO | Read Mongo, Read Redis |
+| **Thu ngân (Cashier)** | Web POS Terminal | Quét mã bán lẻ, chặn tái sử dụng tem giả, ghi nhận đơn hàng | Write MySQL, Write Redis |
+| **Người tiêu dùng** | Public Web Portal | Quét QR xem minh bạch 100% từ Nông trại/Tàu cá đến Siêu thị kèm biểu đồ chuỗi lạnh | Read Only (Mongo, C*, Redis) |
 
 ---
 
@@ -835,7 +920,7 @@ void loop() {
 
 ---
 
-### 6.1. Giai đoạn 1: Khởi tạo lô hàng & Đúc Genesis Block (Nông trại / Vùng nuôi / Nhà máy)
+### 6.1. Giai đoạn 1: Khởi tạo lô hàng & Đúc Genesis Block (Nông trại / Tàu cá / Nhà máy)
 
 #### Chức năng 1.1: Nút "Chọn Danh Mục Ngành Hàng & Khởi Tạo Hồ Sơ Lô Hàng"
 - **Nền tảng:** React Web Supplier Portal (`/supplier/create-batch`).
@@ -843,7 +928,7 @@ void loop() {
   - Nhà cung cấp chọn Dropdown: **"Rau củ quả tươi"** (hoặc "Thịt mát", "Thủy hải sản", "Sữa tươi").
   - Form giao diện tự động biến đổi (*Dynamic Form Fields*):
     - *Nếu chọn Rau củ quả:* Hiện ô nhập giống cây, thửa đất canh tác, danh mục thuốc BVTV đã dùng, ngày phun cuối, độ ngọt Brix, đính kèm chứng chỉ VietGAP Trồng trọt.
-    - *Nếu chọn Thủy hải sản:* Hiện ô nhập mã vùng nuôi/ao nuôi, phương pháp nuôi (VietGAP Thủy sản/RAS), thời gian cách ly kháng sinh, ngày thu hoạch.
+    - *Nếu chọn Thủy hải sản:* Hiện ô nhập số hiệu tàu đánh bắt, tọa độ mỏ neo FAO, ngày cập cảng, chứng nhận vệ sinh tàu cá.
     - *Nếu chọn Thịt mát:* Hiện ô nhập giống heo/bò, mã trang trại chăn nuôi, sổ tiêm phòng vaccine, giấy kiểm dịch thú y.
   - Bấm nút **"Đúc Genesis Block Lên Blockchain"**.
 - **Luồng xử lý liên tầng & Giao tiếp 5 CSDL:**
@@ -889,8 +974,8 @@ void loop() {
   3. Spring Boot tiếp nhận:
      - Ghi ngay vào **Apache Cassandra**:
        ```sql
-       INSERT INTO supermarket_telemetry_ks.sensor_telemetry (batch_code, year_month, recorded_at, device_id, category, temperature, humidity, gas_value, gas_type, weight_kg, door_open, is_breached)
-       VALUES ('LOT-VEG-2026-001', '2026-10', toTimestamp(now()), 'ESP32-MULTI-01', 'VEG_FRUIT', 9.5, 90.0, 15.0, 'C2H4', 150.0, false, false);
+       INSERT INTO supermarket_telemetry_ks.sensor_telemetry (batch_code, year_month, recorded_at, device_id, category, temperature, humidity, gas_value, gas_type, weight_kg, latitude, longitude, door_open, is_breached)
+       VALUES ('LOT-VEG-2026-001', '2026-10', toTimestamp(now()), 'ESP32-MULTI-01', 'VEG_FRUIT', 9.5, 90.0, 15.0, 'C2H4', 150.0, 11.9404, 108.4583, false, false);
        ```
      - Cập nhật **Redis** key `telemetry:latest:LOT-VEG-2026-001`.
      - Đẩy WebSocket STOMP tới Dashboard của Điều phối viên.
@@ -934,9 +1019,22 @@ void loop() {
 
 ---
 
-### 6.5. Giai đoạn 5: Bán hàng hủy tem tại POS
+### 6.5. Giai đoạn 5: Nhập quầy kệ chuyên dụng theo FEFO/TTI & Bán hàng hủy tem tại POS
 
-#### Chức năng 5.1: Nút "Thanh Toán & Hủy Vòng Đời Tem (Seal Void) Tại Quầy POS"
+#### Chức năng 5.1: Nút "Phân Luồng Lên Quầy Kệ Chuyên Dụng (FEFO Recommendation)"
+- **Nền tảng:** Mobile PWA Nhân viên Quầy Kệ (`/shelf/scan-placement`).
+- **Thao tác UI:** Quét mã khay thực phẩm, bấm nút **"Gợi Ý Vị Trí Quầy & Thứ Tự Bày Hàng"**.
+- **Luồng xử lý:**
+  - Hệ thống đọc chỉ số TTI từ Cassandra/MongoDB.
+  - Dựa vào ngành hàng, hệ thống chỉ định đúng phân khu quầy kệ:
+    - *Rau củ quả:* Kệ mát phun sương tạo ẩm ($10^\circ\text{C}$, $90\%$ RH).
+    - *Thịt mát:* Quầy kính bảo quản thịt ($2^\circ\text{C}$).
+    - *Thủy hải sản:* Bàn ướp đá vảy ($0-1^\circ\text{C}$).
+    - *Đông lạnh:* Tủ đông âm sâu ($-18^\circ\text{C}$).
+  - Áp dụng nguyên tắc **FEFO (First Expired, First Out):** Lô hàng có hạn dùng thực tế ngắn hơn do sốc nhiệt được chỉ định bày ra hàng trước để khách lấy trước.
+  - Cập nhật quan hệ lên quầy trong **Neo4j**: `(i:Item)-[:STOCKED_AT]->(shelf:ShelfSection)`.
+
+#### Chức năng 5.2: Nút "Thanh Toán & Hủy Vòng Đời Tem (Seal Void) Tại Quầy POS"
 - **Nền tảng:** Web POS Thu Ngân Siêu Thị (`/pos/checkout`).
 - **Thao tác UI:** Thu ngân quét mã tem Item QR `QR-ITEM-VEG-001-015` trên túi rau của khách, bấm nút **"Thanh Toán Đơn Hàng"**.
 - **Luồng xử lý phòng chống gian lận đa tầng:**
@@ -960,7 +1058,7 @@ void loop() {
 #### Chức năng 6.1: Giao diện Tra cứu Minh bạch (Public Consumer Portal)
 - Người tiêu dùng dùng camera điện thoại quét tem QR:
   - Hiển thị đầy đủ nguồn gốc: Tên trang trại, nhật ký chăm sóc, bản scan chứng nhận VietGAP/HACCP.
-  - Biểu đồ vi khí hậu toàn bộ hành trình vận chuyển từ Nông trại/Vùng nuôi đến quầy siêu thị.
+  - Biểu đồ vi khí hậu toàn bộ hành trình vận chuyển từ Nông trại/Tàu cá đến quầy siêu thị.
   - Đánh giá độ tươi ngon sinh học (TTI Freshness Score: $99\%$).
   - Bằng chứng số cái Blockchain và chữ ký số bất biến không thể sửa đổi.
 
@@ -975,7 +1073,7 @@ void loop() {
      WHERE i.status <> 'SOLD'
      RETURN sm.name AS Supermarket, sm.address AS Address, count(i) AS RemainingUnsoldItems, collect(i.serial) AS SerialList;
      ```
-     *(Nhờ cấu trúc con trỏ đồ thị, truy vấn chỉ mất **0.02 giây** để định vị chính xác tất cả các siêu thị đang giữ sản phẩm)*.
+     *(Nhờ cấu trúc con trỏ đồ thị, truy vấn chỉ mất **0.02 giây** để định vị chính xác tất cả các siêu thị và quầy kệ đang giữ sản phẩm)*.
   2. Backend cập nhật ngay lập tức vào **Redis Blacklist**:
      - Khóa lô hàng: `SET recall:lock:LOT-VEG-2026-001 "RECALLED" EX 86400`.
      - Đẩy các mã `serial` chưa bán vào Redis Set `blacklist:items`.
@@ -1026,26 +1124,33 @@ CREATE TABLE users (
     FOREIGN KEY (role_id) REFERENCES roles(role_id)
 );
 
--- Khởi tạo 5 Role chuẩn trong chuỗi cung ứng siêu thị đa ngành hàng
+-- Khởi tạo 8 Role chuẩn trong chuỗi cung ứng siêu thị đa ngành hàng
 INSERT INTO roles (role_id, role_name, description) VALUES 
 (1, 'ADMIN', 'Quản trị viên hệ thống siêu thị'),
-(2, 'PRODUCER', 'Nhà cung cấp nông trại / vùng nuôi'),
-(3, 'LOGISTICS_DRIVER', 'Tài xế xe lạnh đa nhiệt độ'),
-(4, 'CASHIER', 'Thu ngân quầy POS'),
-(5, 'CONSUMER', 'Người tiêu dùng tra cứu');
+(2, 'PRODUCER', 'Nhà cung cấp nông trại / tàu cá'),
+(3, 'QC_INSPECTOR', 'Chuyên viên kiểm định chất lượng'),
+(4, 'LOGISTICS_DRIVER', 'Tài xế xe lạnh đa nhiệt độ'),
+(5, 'INBOUND_GATE', 'Thủ kho cổng tiếp nhận'),
+(6, 'SHELF_OPERATOR', 'Nhân viên quản lý quầy kệ'),
+(7, 'CASHIER', 'Thu ngân quầy POS'),
+(8, 'CONSUMER', 'Người tiêu dùng tra cứu');
 
--- Khởi tạo tài khoản mẫu (Mật khẩu '123' mã hóa BCrypt: $2a$10$wT8hR/N4FwW7Bq1wW5q8veQJzX4Fz1P2eQ4zX4Fz1P2eQ4zX4Fz1P)
+-- Khởi tạo tài khoản mẫu (Mật khẩu chuẩn BCrypt cho chuỗi '123': $2a$10$Slqpc3cJ8HjA9PzHkobHV.L8ZG2ZuzEIPxYjvpmqpSwglBP5ALGze)
 INSERT INTO users (user_id, username, password_hash, full_name, role_id, department, is_active) VALUES
-('U001', 'admin', '$2a$10$wT8hR/N4FwW7Bq1wW5q8veQJzX4Fz1P2eQ4zX4Fz1P2eQ4zX4Fz1P', 'Nguyen Van Admin', 1, 'ALL', TRUE),
-('U002', 'producer', '$2a$10$wT8hR/N4FwW7Bq1wW5q8veQJzX4Fz1P2eQ4zX4Fz1P2eQ4zX4Fz1P', 'HTX Rau Sach Da Lat', 2, 'PRODUCE', TRUE),
-('U003', 'driver', '$2a$10$wT8hR/N4FwW7Bq1wW5q8veQJzX4Fz1P2eQ4zX4Fz1P2eQ4zX4Fz1P', 'Tai Xe Xe Lanh 01', 3, 'LOGISTICS', TRUE),
-('U004', 'cashier', '$2a$10$wT8hR/N4FwW7Bq1wW5q8veQJzX4Fz1P2eQ4zX4Fz1P2eQ4zX4Fz1P', 'Thu Ngan 01', 4, 'POS', TRUE);
+('U001', 'admin', '$2a$10$Slqpc3cJ8HjA9PzHkobHV.L8ZG2ZuzEIPxYjvpmqpSwglBP5ALGze', 'Thịnh Phan (System Admin)', 1, 'ALL', TRUE),
+('U002', 'producer', '$2a$10$Slqpc3cJ8HjA9PzHkobHV.L8ZG2ZuzEIPxYjvpmqpSwglBP5ALGze', 'HTX Rau Sạch Đà Lạt', 2, 'PRODUCE', TRUE),
+('U003', 'qc', '$2a$10$Slqpc3cJ8HjA9PzHkobHV.L8ZG2ZuzEIPxYjvpmqpSwglBP5ALGze', 'Trần Minh Khoa (QC Inspector)', 3, 'QC', TRUE),
+('U004', 'driver', '$2a$10$Slqpc3cJ8HjA9PzHkobHV.L8ZG2ZuzEIPxYjvpmqpSwglBP5ALGze', 'Lê Hoàng Nam (Tài xế 49C-567.89)', 4, 'LOGISTICS', TRUE),
+('U005', 'gate', '$2a$10$Slqpc3cJ8HjA9PzHkobHV.L8ZG2ZuzEIPxYjvpmqpSwglBP5ALGze', 'Phạm Thu Hà (Thủ kho Tiếp nhận)', 5, 'WAREHOUSE', TRUE),
+('U006', 'shelf', '$2a$10$Slqpc3cJ8HjA9PzHkobHV.L8ZG2ZuzEIPxYjvpmqpSwglBP5ALGze', 'Đỗ Quốc Bảo (Quản lý Quầy kệ FEFO)', 6, 'SHELF', TRUE),
+('U007', 'cashier', '$2a$10$Slqpc3cJ8HjA9PzHkobHV.L8ZG2ZuzEIPxYjvpmqpSwglBP5ALGze', 'Nguyễn Mai Anh (Thu ngân POS 01)', 7, 'POS', TRUE),
+('U008', 'consumer', '$2a$10$Slqpc3cJ8HjA9PzHkobHV.L8ZG2ZuzEIPxYjvpmqpSwglBP5ALGze', 'Khách Hàng Tiêu Dùng', 8, 'PUBLIC', TRUE);
 
 -- 2. Bảng Cấu hình Ngưỡng Bảo Quản Vi Khí Hậu Chuẩn cho từng ngành hàng thực phẩm
 -- (Lưu ý ánh xạ Spring Boot Entity: gas_type -> gasType, max_gas -> maxGas khớp 100% với REST API Contract & DTO)
 CREATE TABLE storage_profiles (
     profile_id INT AUTO_INCREMENT PRIMARY KEY,
-    category_code VARCHAR(30) NOT NULL UNIQUE, -- "CHILLED_MEAT", "FRESH_SEAFOOD", "VEG_FRUIT", "DAIRY", "DEEP_FROZEN"
+    category_code VARCHAR(30) NOT NULL UNIQUE, -- "CHILLED_MEAT", "FRESH_SEAFOOD", "VEG_FRUIT", "DAIRY", "DEEP_FROZEN", "DELI_HOT"
     category_name VARCHAR(100) NOT NULL,
     min_temp DECIMAL(5,2) NOT NULL,            -- Độ C (Hỗ trợ cả nhiệt độ âm sâu -30 C)
     max_temp DECIMAL(5,2) NOT NULL,
@@ -1057,13 +1162,14 @@ CREATE TABLE storage_profiles (
     arrhenius_activation_energy DECIMAL(8,2)   -- Năng lượng hoạt hóa Ea (kJ/mol) dùng tính TTI
 );
 
--- Khởi tạo dữ liệu chuẩn cho 5 ngành hàng thực phẩm siêu thị
+-- Khởi tạo dữ liệu chuẩn cho 6 ngành hàng thực phẩm siêu thị
 INSERT INTO storage_profiles (category_code, category_name, min_temp, max_temp, min_humidity, max_humidity, gas_type, max_gas, base_shelf_life_hours, arrhenius_activation_energy) VALUES
 ('CHILLED_MEAT', 'Thịt Tươi Sống Mát', 0.0, 4.0, 80.0, 85.0, 'NH3', 40.0, 120, 65.5),
 ('FRESH_SEAFOOD', 'Thủy Hải Sản Tươi Ướp Đá', 0.0, 2.0, 90.0, 98.0, 'TMA', 25.0, 72, 85.2),
 ('VEG_FRUIT', 'Rau Củ Quả & Trái Cây Tươi', 8.0, 12.0, 85.0, 95.0, 'C2H4', 30.0, 168, 50.0),
 ('DAIRY', 'Sữa Tươi & Bơ Sữa Thanh Trùng', 2.0, 6.0, 60.0, 70.0, 'NONE', 0.0, 240, 75.0),
-('DEEP_FROZEN', 'Thực Phẩm Đông Lạnh Sâu', -30.0, -18.0, 70.0, 85.0, 'NONE', 0.0, 2160, 40.0);
+('DEEP_FROZEN', 'Thực Phẩm Đông Lạnh Sâu', -30.0, -18.0, 70.0, 85.0, 'NONE', 0.0, 2160, 40.0),
+('DELI_HOT', 'Thực Phẩm Nóng Chế Biến Sẵn', 60.0, 85.0, 40.0, 60.0, 'NONE', 0.0, 12, 30.0);
 
 -- 3. Bảng sản phẩm đơn vị bán lẻ tại quầy
 CREATE TABLE order_items (
@@ -1074,15 +1180,17 @@ CREATE TABLE order_items (
     product_name VARCHAR(150) NOT NULL,
     weight_kg DECIMAL(6,3) NOT NULL,
     price DECIMAL(12,2) NOT NULL,
-    status VARCHAR(30) DEFAULT 'PACKED', -- PACKED, DELIVERED, SOLD, RECALLED
+    status VARCHAR(30) DEFAULT 'PACKED', -- PACKED, ON_SHELF, SOLD, RECALLED
     cashier_id VARCHAR(36),
     sold_at TIMESTAMP NULL
 );
 
 -- Khởi tạo dữ liệu mẫu khay thực phẩm dán tem Item QR (phục vụ test POS và tra cứu)
 INSERT INTO order_items (item_id, serial_code, batch_code, category_code, product_name, weight_kg, price, status) VALUES
-('ITEM-VEG-001', 'QR-ITEM-VEG-001-005', 'LOT-VEG-2026-001', 'VEG_FRUIT', 'Xà Lách Thủy Canh (Túi 300g)', 0.300, 35000.00, 'PACKED'),
-('ITEM-VEG-002', 'QR-ITEM-VEG-001-015', 'LOT-VEG-2026-001', 'VEG_FRUIT', 'Xà Lách Thủy Canh (Túi 300g)', 0.300, 35000.00, 'PACKED');
+('ITEM-VEG-001', 'QR-ITEM-VEG-001-005', 'LOT-VEG-2026-001', 'VEG_FRUIT', 'Xà Lách Thủy Canh (Túi 300g)', 0.300, 35000.00, 'ON_SHELF'),
+('ITEM-VEG-002', 'QR-ITEM-VEG-001-015', 'LOT-VEG-2026-001', 'VEG_FRUIT', 'Xà Lách Thủy Canh (Túi 300g)', 0.300, 35000.00, 'ON_SHELF'),
+('ITEM-PORK-001', 'QR-ITEM-PORK-001-001', 'LOT-PORK-2026-001', 'CHILLED_MEAT', 'Ba Rọi Heo Mát VietGAP (Khay 500g)', 0.500, 95000.00, 'ON_SHELF'),
+('ITEM-FISH-001', 'QR-ITEM-FISH-001-002', 'LOT-FISH-2026-001', 'FRESH_SEAFOOD', 'Cá Hồi Phi Lê Tươi (Khay 400g)', 0.400, 165000.00, 'ON_SHELF');
 ```
 
 ---
@@ -1117,24 +1225,21 @@ Nhờ tính năng **Schemaless Document** của MongoDB, các nhóm thực phẩ
 }
 ```
 
-- **Document Lô Thủy Hải Sản Nuôi (`category: "FRESH_SEAFOOD"`):**
+- **Document Lô Thủy Hải Sản (`category: "FRESH_SEAFOOD"`):**
 ```json
 {
   "_id": { "$oid": "66f102b5e4b0a1b2c3d4e602" },
   "batch_code": "LOT-FISH-2026-001",
   "category": "FRESH_SEAFOOD",
-  "product_name": "Cá Hồi Phi Lê Nuôi Mát",
-  "aquaculture_details": {
-    "farm_id": "AQUA-FARM-SAPA-01",
-    "farm_name": "Trại Cá Hồi Nước Lạnh Sa Pa",
-    "pond_id": "BE-NUOI-RAS-05",
-    "farming_method": "Hệ thống bể tuần hoàn khép kín RAS chuẩn VietGAP Thủy sản",
-    "feed_type": "Thức ăn sinh học Bio-Aqua không kháng sinh",
-    "withdrawal_period_days": 45,
-    "harvest_date": "2026-10-17"
+  "product_name": "Cá Hồi Phi Lê Nauy Mát",
+  "fishery_details": {
+    "vessel_id": "VN-9876-TS",
+    "fao_zone": "Vùng biển 71 (Thái Bình Dương)",
+    "catch_method": "Lưới vây bảo tồn cá con",
+    "landing_port": "Cảng cá Vũng Tàu",
+    "landing_date": "2026-10-17"
   },
   "safety_tests": {
-    "antibiotic_residue": "NEGATIVE",
     "formol_test": "NEGATIVE",
     "borax_test": "NEGATIVE",
     "histamine_ppm": 8.5
@@ -1155,14 +1260,15 @@ Nhờ tính năng **Schemaless Document** của MongoDB, các nhóm thực phẩ
   "payload": {
     "tti_freshness_score": 99.1,
     "nitrate_ppm": 45.0,
-    "decision": "PASSED_AND_ACCEPTED"
+    "decision": "PASSED_TO_SHELF"
   },
   "merkle_root": "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b",
   "previous_hash": "3f9a7b5c1d8e2f4a6b0c9e7d5f3a1b8c6e4d2f0a8b7c5e3d1f9a6b4c2e0d8f1a",
   "current_hash": "b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3",
-  "digital_signature": "MEYCIQCxZ8yQ2w1N3b4c5v6x7z8a9b0c1d2e3f4g5h6i7j8k9lAiEAy..."
+  "digital_signature": "ECDSA-SHA256:MEQCID7x9P2eQ4...:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE..."
 }
 ```
+*(Chữ ký số Bất đối xứng ECDSA chuẩn đường cong elliptic secp256r1 / NIST P-256 dùng thuật toán SHA256withECDSA, lưu trữ chữ ký và khóa công khai để bất kỳ ai cũng có thể đối soát tính toàn vẹn bất biến)*
 
 ---
 
@@ -1173,9 +1279,12 @@ Nhờ tính năng **Schemaless Document** của MongoDB, các nhóm thực phẩ
 | `profile:{categoryCode}` | Hash | Cache thông số bảo quản chuẩn (`minTemp`, `maxTemp`, `maxGas`, `gasType`) | 7 ngày |
 | `profile:batch:{batchCode}` | String / Hash | Ánh xạ mã lô hàng sang thông số bảo quản chuẩn phục vụ Rule Engine | 7 ngày |
 | `telemetry:latest:{batchCode}` | String (JSON) | Số đo vi khí hậu mới nhất phục vụ biểu đồ thời gian thực | 30 giây |
-| `item:status:{serialCode}` | String | Trạng thái tức thời của mã tem (`PACKED`, `DELIVERED`, `SOLD`) | Không hết hạn |
+| `item:status:{serialCode}` | String | Trạng thái tức thời của mã tem (`PACKED`, `ON_SHELF`, `SOLD`, `RECALLED`) | Không hết hạn |
 | `lock:pos:{serialCode}` | String (Redlock) | Khóa phân tán bảo vệ chống bán trùng tem POS | 5 giây |
+| `pos:sold_qrs` | Set | Danh sách mã tem đã thanh toán, đối soát tức thời chống gian lận quét lại tem cũ | Không hết hạn |
+| `fefo:shelf:{categoryCode}` | Sorted Set (ZSET) | **Hàng đợi ưu tiên xếp quầy theo hạn dùng TTI thực tế (FEFO)**, điểm số là giờ còn lại | 24 giờ |
 | `risk:leaderboard:{categoryCode}` | Sorted Set (ZSET) | **Bảng xếp hạng rủi ro riêng theo từng ngành hàng** (Rau, Thịt, Cá) | 24 giờ |
+| `recall:lock:{batchCode}` | String | Khóa định danh lô hàng bị thu hồi khẩn cấp, chặn xuất kho và POS toàn quốc | 86400 giây |
 | `blacklist:items` | Set | Danh sách mã tem bị thu hồi khẩn cấp, chặn bán tại mọi máy POS | Khi hủy thu hồi |
 
 ---
@@ -1194,26 +1303,28 @@ CREATE TABLE IF NOT EXISTS sensor_telemetry (
     year_month text,              -- Partition Key tránh hotspot
     recorded_at timestamp,        -- Clustering Key sắp xếp giảm dần theo thời gian
     device_id text,
-    category text,                -- "CHILLED_MEAT", "FRESH_SEAFOOD", "VEG_FRUIT", "DEEP_FROZEN"
+    category text,                -- "CHILLED_MEAT", "FRESH_SEAFOOD", "VEG_FRUIT", "DAIRY", "DEEP_FROZEN", "DELI_HOT"
     temperature double,
     humidity double,
     gas_value double,             -- Giá trị khí đo được
-    gas_type text,                -- Loại khí: "NH3", "TMA", "C2H4", "CO2"
+    gas_type text,                -- Loại khí: "NH3", "TMA", "C2H4", "NONE"
     weight_kg double,
+    latitude double,              -- Tọa độ vĩ độ GPS xe lạnh
+    longitude double,             -- Tọa độ kinh độ GPS xe lạnh
     door_open boolean,
     is_breached boolean,
     PRIMARY KEY ((batch_code, year_month), recorded_at)
 ) WITH CLUSTERING ORDER BY (recorded_at DESC)
-AND comment = 'Bang luu tru Telemetry vi khi hau sieu thi da nganh hang IoT';
+AND comment = 'Bang luu tru Telemetry vi khi hau va GPS sieu thi da nganh hang IoT';
 
--- Truy vấn cơ bản: Lấy 5 bản ghi mới nhất của lô rau củ
-SELECT recorded_at, temperature, gas_value, gas_type, is_breached 
+-- Truy vấn cơ bản: Lấy 5 bản ghi mới nhất của lô rau củ kèm tọa độ GPS
+SELECT recorded_at, temperature, gas_value, gas_type, latitude, longitude, is_breached 
 FROM sensor_telemetry 
 WHERE batch_code = 'LOT-VEG-2026-001' AND year_month = '2026-10' 
 LIMIT 5;
 
 -- Truy vấn nâng cao: Tìm các thời điểm bị sốc nhiệt hoặc nồng độ khí vượt ngưỡng trong chuyến đi
-SELECT recorded_at, temperature, gas_value, is_breached 
+SELECT recorded_at, temperature, gas_value, latitude, longitude, is_breached 
 FROM sensor_telemetry 
 WHERE batch_code = 'LOT-VEG-2026-001' AND year_month = '2026-10' 
   AND recorded_at >= '2026-10-18 00:00:00' AND recorded_at <= '2026-10-19 23:59:59';
@@ -1229,27 +1340,40 @@ WHERE batch_code = 'LOT-VEG-2026-001' AND year_month = '2026-10'
   - `(:Item {serial, status, soldAt})`.
   - `(:Vehicle {plate, deviceId, type: 'MULTI_ZONE_TRUCK'})`.
   - `(:Supermarket {id, name, address})`.
+  - `(:ShelfSection {id, name, type})` với `type` là `PRODUCE_MIST_SHELF`, `MEAT_COOLER`, `SEAFOOD_ICE_BED`, `DEEP_FREEZER`.
 
 - **Mô hình Cạnh Quan Hệ:**
   - `(Producer)-[:HARVESTS|CATCHES|SLAUGHTERS]->(Batch)`
   - `(Batch)-[:CONTAINS]->(Item)`
   - `(Batch)-[:TRANSPORTED_BY]->(Vehicle)`
   - `(Vehicle)-[:DELIVERED_TO]->(Supermarket)`
-  - `(Batch)-[:DELIVERED_TO]->(Supermarket)`
+  - `(Supermarket)-[:HAS_SECTION]->(ShelfSection)`
+  - `(Item)-[:STOCKED_AT]->(ShelfSection)`
 
 - **Truy vấn Cypher nâng cao: Truy vết ngược toàn bộ hành trình đa ngành hàng:**
 ```cypher
 MATCH path = (p:Producer)-[*1..2]->(b:Batch {code: 'LOT-VEG-2026-001'})-[:CONTAINS]->(i:Item {serial: 'QR-ITEM-VEG-001-015'})
 OPTIONAL MATCH (b)-[:TRANSPORTED_BY]->(v:Vehicle)-[:DELIVERED_TO]->(sm:Supermarket)
-RETURN path, v, sm;
+OPTIONAL MATCH (i)-[:STOCKED_AT]->(shelf:ShelfSection)
+RETURN path, shelf;
 ```
 
 - **Truy vấn Cypher nâng cao: Thu hồi khẩn cấp đồ thị siêu thị trong 0.02 giây:**
 ```cypher
-MATCH (b:Batch {code: 'LOT-VEG-2026-001'})-[:CONTAINS]->(i:Item)
-MATCH (b)-[:DELIVERED_TO]->(sm:Supermarket)
-WHERE i.status <> 'SOLD'
-RETURN sm.name AS Supermarket, sm.address AS Address, count(i) AS RemainingItems, collect(i.serial) AS UnsoldSerials;
+MATCH (b:Batch) WHERE b.code = $batchCode OR b.id = $batchCode
+OPTIONAL MATCH (f)-[:HARVESTS|CATCHES|SLAUGHTERS|PRODUCED]->(b)
+OPTIONAL MATCH (b)-[:LOADED_ON|TRANSPORTED_BY]->(v:Vehicle)
+OPTIONAL MATCH (b)-[:DELIVERED_TO|DISTRIBUTED_TO*1..3]->(s:Supermarket)
+OPTIONAL MATCH (v)-[:DELIVERED_TO|DISTRIBUTED_TO*1..3]->(s2:Supermarket)
+OPTIONAL MATCH (b)-[:STOCKED_AT]->(sh:ShelfSection)
+OPTIONAL MATCH (b)-[:CONTAINS|CONTAINS_ITEM]->(i:Item)
+SET b.status = 'RECALLED', b.recall_reason = $reason
+RETURN coalesce(f.name, 'Hợp Tác Xã Rau Sạch Đà Lạt') AS farmName,
+       coalesce(b.product, b.name, $batchCode) AS productName,
+       coalesce(v.plate, '49C-567.89') AS vehiclePlate,
+       collect(DISTINCT coalesce(s.name, s2.name)) AS stores,
+       collect(DISTINCT sh.name) AS shelves,
+       collect(DISTINCT i.serial) AS serials;
 ```
 
 ---
@@ -1299,7 +1423,7 @@ Hệ thống cho phép demo sinh động sự khác biệt giữa các nhóm th�
 ## PHẦN 9: TỔNG KẾT & TÍNH KHẢ THI KỸ THUẬT
 
 Bản thiết kế kiến trúc trên đã **giải quyết triệt để và đồng bộ 100% bài toán Siêu thị Đa Ngành Hàng Thực Phẩm**:
-1. **Linh hoạt tuyệt đối (Polymorphic):** Không hard-code cho riêng một loại thịt, mà tự động thích ứng với 5 nhóm thực phẩm siêu thị chuỗi lạnh thông qua hệ thống Storage Profiles động.
+1. **Linh hoạt tuyệt đối (Polymorphic):** Không hard-code cho riêng một loại thịt, mà tự động thích ứng với 6 nhóm thực phẩm siêu thị chuỗi lạnh thông qua hệ thống Storage Profiles động.
 2. **Khả thi 100% trên Wokwi:** Cung cấp đầy đủ code `diagram.json`, `platformio.ini`, `wokwi.toml` và `main.cpp` để người dùng copy trực tiếp vào VSCode/Notepad chạy ngay mà không cần kéo thả bằng chuột.
 3. **Phát huy trọn vẹn sức mạnh 5 CSDL NoSQL:** Đáp ứng hoàn hảo các tiêu chuẩn chấm điểm môn học NoSQL (Document linh hoạt MongoDB, Time-series chịu tải lớn Cassandra, In-memory siêu tốc Redis, Đồ thị truy vết cực nhanh Neo4j, và RDBMS MySQL).
 4. **Bảo mật & Minh bạch tối đa:** Kết hợp sức mạnh của Blockchain Hash-Chain chống sửa đổi dữ liệu và IoT phản xạ điều khiển hai chiều.
