@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   SmartChainCube,
@@ -13,6 +13,8 @@ import {
   ChevronLeft,
   ArrowUpRight,
   UserCheck,
+  Box,
+  X,
 } from '../components/MomentumIcons';
 
 // Vector SVG chuẩn chính thức của Google (4 màu)
@@ -59,6 +61,81 @@ export default function AuthPages({
 
   // Xác định cổng hiện tại
   const currentPortal = isPathAdmin ? 'admin' : isPathEnterprise ? 'enterprise' : isPathConsumer ? 'consumer' : 'gateway';
+
+  // Client ID chính thức đã đăng ký trên Google Cloud Console
+  const DEFAULT_GOOGLE_CLIENT_ID = '1071098222333-bhsipdrp2bv1421u51jk2tatt252221k.apps.googleusercontent.com';
+
+  // State cấu hình & điều phối Google OAuth 2.0 Thật (Google Identity Services)
+  const [showGoogleConfigModal, setShowGoogleConfigModal] = useState(false);
+  const [googleClientIdInput, setGoogleClientIdInput] = useState(() => {
+    return (
+      localStorage.getItem('smartchain_google_client_id') ||
+      import.meta.env.VITE_GOOGLE_CLIENT_ID ||
+      DEFAULT_GOOGLE_CLIENT_ID
+    );
+  });
+
+  // Kích hoạt cửa sổ đăng nhập Google chính thức (accounts.google.com)
+  const triggerRealGoogleSignIn = (forcedClientId = null) => {
+    const clientId = (forcedClientId || googleClientIdInput || DEFAULT_GOOGLE_CLIENT_ID).trim();
+
+    if (!clientId) {
+      setShowGoogleConfigModal(true);
+      return;
+    }
+
+    if (!window.google || !window.google.accounts || !window.google.accounts.oauth2) {
+      setAuthError('Đang tải thư viện Google Identity Services từ Google... Vui lòng kiểm tra kết nối mạng và thử lại sau giây lát!');
+      return;
+    }
+
+    try {
+      setAuthError('');
+      const tokenClient = window.google.accounts.oauth2.initTokenClient({
+        client_id: clientId,
+        scope: 'openid email profile',
+        callback: async (tokenResponse) => {
+          if (tokenResponse.error) {
+            setAuthError('Đăng nhập Google bị hủy hoặc thất bại: ' + (tokenResponse.error_description || tokenResponse.error));
+            return;
+          }
+          if (!tokenResponse.access_token) {
+            setAuthError('Google không phản hồi Access Token hợp lệ!');
+            return;
+          }
+
+          // Gọi Google UserInfo API từ chính máy chủ Google để lấy dữ liệu thật
+          try {
+            const gRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+              headers: { Authorization: `Bearer ${tokenResponse.access_token}` },
+            });
+            const realUser = await gRes.json();
+            if (!realUser.email) {
+              throw new Error('Google không cung cấp địa chỉ email được xác thực!');
+            }
+
+            // Gửi dữ liệu thật kèm accessToken cho Backend SmartChain cấp JWT
+            await handleGoogleSignIn({
+              email: realUser.email,
+              name: realUser.name || realUser.given_name || 'Khách Hàng Google',
+              picture: realUser.picture || '',
+              accessToken: tokenResponse.access_token,
+              sub: realUser.sub,
+            });
+          } catch (err) {
+            console.error('Lỗi khi lấy thông tin Google User:', err);
+            setAuthError('Lỗi xác thực tài khoản Google: ' + err.message);
+          }
+        },
+      });
+
+      // Mở cửa sổ popup Google thật chính thức
+      tokenClient.requestAccessToken({ prompt: 'select_account' });
+    } catch (err) {
+      console.error('Lỗi khởi tạo Google Token Client:', err);
+      setAuthError('Lỗi khởi tạo Google OAuth: ' + err.message);
+    }
+  };
 
   // Dữ liệu nội dung theo từng cổng chuyên biệt
   const heroContent = {
@@ -287,20 +364,102 @@ export default function AuthPages({
               {currentPortal === 'enterprise' && (
                 <form onSubmit={(e) => { e.preventDefault(); handleLoginSubmit(e); }} className="space-y-4">
                   <div>
-                    <label className="text-xs font-bold uppercase tracking-wider text-white/70 block mb-1.5">
-                      Vai Trò Công Tác *
-                    </label>
-                    <select
-                      value={enterpriseLoginRole}
-                      onChange={(e) => setEnterpriseLoginRole(e.target.value)}
-                      className="w-full rounded-2xl border border-white/20 bg-white/[0.10] backdrop-blur-md px-4 py-3 text-sm font-bold text-white focus:outline-none focus:border-[#F95716] transition-all"
-                    >
-                      <option value="LOGISTICS_DRIVER" className="bg-[#1C140F] text-white">Tài Xế Xe Lạnh (LOGISTICS_DRIVER)</option>
-                      <option value="PRODUCER" className="bg-[#1C140F] text-white">Nông Trại Sản Xuất (PRODUCER)</option>
-                      <option value="QC_INSPECTOR" className="bg-[#1C140F] text-white">KCS Kiểm Định (QC_INSPECTOR)</option>
-                      <option value="SHELF_OPERATOR" className="bg-[#1C140F] text-white">Quản Lý Kệ FEFO (SHELF_OPERATOR)</option>
-                      <option value="CASHIER" className="bg-[#1C140F] text-white">Thu Ngân Quầy POS (CASHIER)</option>
-                    </select>
+                    <div className="flex items-center justify-between mb-2">
+                      <label className="text-xs font-bold uppercase tracking-wider text-white/80">
+                        Chọn Vai Trò Doanh Nghiệp (6 Vai Trò):
+                      </label>
+                      <span className="text-[11px] text-[#F95716] font-mono font-bold">
+                        {enterpriseLoginRole}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {[
+                        {
+                          id: 'LOGISTICS_DRIVER',
+                          title: 'Tài Xế Xe Lạnh',
+                          code: 'driver_01',
+                          icon: Truck,
+                          desc: 'Vận chuyển & vi khí hậu',
+                        },
+                        {
+                          id: 'PRODUCER',
+                          title: 'Nông Trại Sản Xuất',
+                          code: 'farm_dalat',
+                          icon: Layers,
+                          desc: 'Khai báo & Genesis #0',
+                        },
+                        {
+                          id: 'INBOUND_GATE',
+                          title: 'Thủ Kho Tiếp Nhận',
+                          code: 'inbound_01',
+                          icon: Box,
+                          desc: 'Tiếp nhận xe tại cổng kho',
+                        },
+                        {
+                          id: 'QC_INSPECTOR',
+                          title: 'KCS Kiểm Định TTI',
+                          code: 'qc_gate',
+                          icon: ShieldCheck,
+                          desc: 'Đối soát Arrhenius & ký số',
+                        },
+                        {
+                          id: 'SHELF_OPERATOR',
+                          title: 'Quản Lý Kệ FEFO',
+                          code: 'shelf_staff',
+                          icon: CheckSquare,
+                          desc: 'Sắp xếp quầy theo hạn dùng',
+                        },
+                        {
+                          id: 'CASHIER',
+                          title: 'Thu Ngân Quầy POS',
+                          code: 'pos_01',
+                          icon: ShoppingCart,
+                          desc: 'Bán lẻ & hủy tem niêm phong',
+                        },
+                      ].map((role) => {
+                        const IconComponent = role.icon;
+                        const isSelected = enterpriseLoginRole === role.id;
+                        return (
+                          <button
+                            type="button"
+                            key={role.id}
+                            onClick={() => {
+                              setEnterpriseLoginRole(role.id);
+                              setAuthUsername(role.code);
+                              setAuthPassword('123');
+                              setAuthError('');
+                            }}
+                            className={`p-2.5 rounded-2xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-1.5 ${
+                              isSelected
+                                ? 'border-[#F95716] bg-[#F95716]/25 shadow-[0_0_15px_rgba(249,87,22,0.35)] ring-1 ring-[#F95716]'
+                                : 'border-white/10 bg-white/[0.05] hover:border-white/30 hover:bg-white/[0.08]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between w-full">
+                              <span
+                                className={`flex h-7 w-7 items-center justify-center rounded-xl ${
+                                  isSelected ? 'bg-[#F95716] text-white' : 'bg-white/10 text-white/70'
+                                }`}
+                              >
+                                <IconComponent size={14} />
+                              </span>
+                              <span className="text-[9.5px] font-mono text-white/50">
+                                {role.code}
+                              </span>
+                            </div>
+                            <div>
+                              <div className="text-xs font-bold text-white leading-tight">
+                                {role.title}
+                              </div>
+                              <div className="text-[10px] text-white/60 leading-tight mt-0.5">
+                                {role.desc}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   <div>
@@ -312,7 +471,7 @@ export default function AuthPages({
                       required
                       value={authUsername}
                       onChange={(e) => setAuthUsername(e.target.value)}
-                      placeholder="driver, producer, qc, shelf, cashier..."
+                      placeholder="driver_01, farm_dalat, inbound_01, qc_gate, shelf_staff, pos_01..."
                       className="w-full rounded-2xl border border-white/20 bg-white/[0.10] backdrop-blur-md px-4 py-3 text-sm font-medium text-white placeholder:text-white/40 focus:outline-none focus:border-[#F95716] focus:bg-white/[0.15] transition-all"
                     />
                   </div>
@@ -336,16 +495,18 @@ export default function AuthPages({
                     disabled={authLoading}
                     className="w-full rounded-2xl bg-[#F95716] hover:bg-[#E0430B] py-3.5 text-sm font-extrabold text-white shadow-[0_8px_25px_rgba(249,87,22,0.40)] hover:scale-[1.01] active:scale-[0.99] transition-all uppercase tracking-wider mt-2 cursor-pointer"
                   >
-                    {authLoading ? 'Đang xác thực...' : 'Đăng Nhập Cán Bộ'}
+                    {authLoading ? 'Đang xác thực...' : 'Đăng Nhập Cán Bộ Doanh Nghiệp'}
                   </button>
 
                   <div className="text-center pt-1 space-y-1">
-                    <span className="text-[11px] text-white/50 block">Bấm để điền mẫu vai trò (Mật khẩu: 123):</span>
+                    <span className="text-[11px] text-white/50 block">Mật khẩu mặc định toàn hệ thống là: <strong className="text-white">123</strong></span>
                     <div className="flex flex-wrap items-center justify-center gap-1.5">
-                      <button type="button" onClick={() => { setEnterpriseLoginRole('LOGISTICS_DRIVER'); setAuthUsername('driver'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">driver</button>
-                      <button type="button" onClick={() => { setEnterpriseLoginRole('PRODUCER'); setAuthUsername('producer'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">producer</button>
-                      <button type="button" onClick={() => { setEnterpriseLoginRole('QC_INSPECTOR'); setAuthUsername('qc'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">qc</button>
-                      <button type="button" onClick={() => { setEnterpriseLoginRole('CASHIER'); setAuthUsername('cashier'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">cashier</button>
+                      <button type="button" onClick={() => { setEnterpriseLoginRole('LOGISTICS_DRIVER'); setAuthUsername('driver_01'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">driver_01</button>
+                      <button type="button" onClick={() => { setEnterpriseLoginRole('PRODUCER'); setAuthUsername('farm_dalat'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">farm_dalat</button>
+                      <button type="button" onClick={() => { setEnterpriseLoginRole('INBOUND_GATE'); setAuthUsername('inbound_01'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">inbound_01</button>
+                      <button type="button" onClick={() => { setEnterpriseLoginRole('QC_INSPECTOR'); setAuthUsername('qc_gate'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">qc_gate</button>
+                      <button type="button" onClick={() => { setEnterpriseLoginRole('SHELF_OPERATOR'); setAuthUsername('shelf_staff'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">shelf_staff</button>
+                      <button type="button" onClick={() => { setEnterpriseLoginRole('CASHIER'); setAuthUsername('pos_01'); setAuthPassword('123'); setAuthError(''); }} className="bg-white/10 hover:bg-[#F95716] cursor-pointer transition-colors px-2 py-0.5 rounded text-white font-mono text-[10.5px]">pos_01</button>
                     </div>
                   </div>
                 </form>
@@ -429,13 +590,23 @@ export default function AuthPages({
 
                       <button
                         type="button"
-                        onClick={handleGoogleSignIn}
+                        onClick={() => triggerRealGoogleSignIn()}
                         disabled={authLoading}
                         className="w-full flex items-center justify-center gap-3 rounded-2xl border border-white/20 bg-white/[0.12] hover:bg-white/[0.22] backdrop-blur-xl py-3 px-4 text-xs font-bold text-white shadow-md hover:scale-[1.01] active:scale-[0.99] transition-all cursor-pointer"
                       >
                         <GoogleGIcon size={18} />
-                        <span>Đăng nhập nhanh với Google Gmail</span>
+                        <span>Đăng nhập trực tiếp bằng Google (accounts.google.com)</span>
                       </button>
+
+                      <div className="flex justify-end pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowGoogleConfigModal(true)}
+                          className="text-[10px] text-white/50 hover:text-white underline cursor-pointer"
+                        >
+                          ⚙️ Cấu hình Google Client ID OAuth 2.0
+                        </button>
+                      </div>
                     </form>
                   ) : (
                     <form onSubmit={(e) => { e.preventDefault(); handleRegisterSubmit(e); }} className="space-y-3">
@@ -580,6 +751,102 @@ export default function AuthPages({
             <span className="hover:text-white cursor-pointer transition-colors">Hỗ Trợ Kỹ Thuật</span>
           </div>
         </footer>
+        {/* MODAL CẤU HÌNH & KẾT NỐI GOOGLE OAUTH 2.0 THẬT (GOOGLE IDENTITY SERVICES) */}
+        {showGoogleConfigModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in text-neutral-800">
+            <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-[#1C140F] border border-orange-950/10 dark:border-orange-500/20 p-6 sm:p-7 shadow-2xl space-y-5 text-left">
+              <div className="flex items-center justify-between pb-3 border-b border-neutral-200 dark:border-neutral-800">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-neutral-100 dark:bg-white/5 border border-neutral-200 dark:border-white/10 shrink-0">
+                    <GoogleGIcon size={22} />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-[#1A1A1A] dark:text-[#F5F5F5]">
+                      Kết Nối Google OAuth 2.0 Thật
+                    </h3>
+                    <p className="text-[11px] text-neutral-400">
+                      Mở cửa sổ đăng nhập trực tiếp từ máy chủ chính thức của Google (accounts.google.com)
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowGoogleConfigModal(false)}
+                  className="p-1.5 rounded-full hover:bg-neutral-100 dark:hover:bg-white/10 text-neutral-400 cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              {/* Hướng dẫn chi tiết tạo Google Client ID */}
+              <div className="p-4 rounded-2xl bg-orange-500/[0.06] border border-[#F95716]/20 text-xs text-[#1A1A1A] dark:text-[#F5F5F5] space-y-2">
+                <div className="font-bold text-[#F95716] flex items-center gap-1.5">
+                  <span>ℹ️ Hướng dẫn cấp phép Google OAuth 2.0 Web Client:</span>
+                </div>
+                <ol className="list-decimal pl-4 space-y-1.5 text-[11.5px] text-neutral-600 dark:text-neutral-300">
+                  <li>
+                    Truy cập trang Quản lý khóa Google:{' '}
+                    <a
+                      href="https://console.cloud.google.com/apis/credentials"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[#F95716] underline font-semibold"
+                    >
+                      console.cloud.google.com/apis/credentials
+                    </a>
+                  </li>
+                  <li>Bấm <strong>Create Credentials</strong> &rarr; Chọn <strong>OAuth client ID</strong> &rarr; Application type: <strong>Web application</strong>.</li>
+                  <li>
+                    Tại mục <strong>Authorized JavaScript origins</strong>, thêm 2 địa chỉ sau:
+                    <div className="mt-1 space-y-1 font-mono text-[11px] bg-black/5 dark:bg-black/30 p-2 rounded-xl">
+                      <div>http://localhost:5173</div>
+                      <div>{window.location.origin}</div>
+                    </div>
+                  </li>
+                  <li>Sao chép mã <strong>Client ID</strong> (dạng: <span className="font-mono text-[#F95716]">...apps.googleusercontent.com</span>) và dán vào ô bên dưới.</li>
+                </ol>
+              </div>
+
+              {/* Ô nhập Google Client ID */}
+              <div className="space-y-2">
+                <label className="text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 block">
+                  Google Client ID Của Bạn *
+                </label>
+                <input
+                  type="text"
+                  value={googleClientIdInput}
+                  onChange={(e) => setGoogleClientIdInput(e.target.value)}
+                  placeholder="Ví dụ: 123456789-abcdef.apps.googleusercontent.com"
+                  className="w-full rounded-2xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-white/[0.03] p-3 text-xs font-mono text-[#1A1A1A] dark:text-white focus:outline-none focus:border-[#F95716]"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+                <button
+                  type="button"
+                  onClick={() => setShowGoogleConfigModal(false)}
+                  className="px-4 py-2.5 rounded-2xl text-xs font-bold text-neutral-500 hover:bg-neutral-100 dark:hover:bg-white/5 cursor-pointer"
+                >
+                  Đóng
+                </button>
+                <button
+                  type="button"
+                  disabled={!googleClientIdInput.trim()}
+                  onClick={() => {
+                    const cleanId = googleClientIdInput.trim();
+                    localStorage.setItem('smartchain_google_client_id', cleanId);
+                    setShowGoogleConfigModal(false);
+                    // Lập tức kích hoạt mở cửa sổ Google thật
+                    setTimeout(() => triggerRealGoogleSignIn(cleanId), 200);
+                  }}
+                  className="px-6 py-2.5 rounded-2xl bg-[#F95716] text-white text-xs font-black shadow-md hover:brightness-105 cursor-pointer disabled:opacity-40"
+                >
+                  Lưu Client ID & Mở Đăng Nhập Google Thật
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
