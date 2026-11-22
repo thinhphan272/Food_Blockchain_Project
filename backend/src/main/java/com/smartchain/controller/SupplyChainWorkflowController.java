@@ -683,6 +683,18 @@ public class SupplyChainWorkflowController {
             // Neo4j optional
         }
 
+        // Tính nhiệt độ trung bình thực tế từ lịch sử cảm biến của chuyến xe
+        List<SensorTelemetryDto> tripTelemetry = cassandraService.getTelemetryByBatch(batchCode);
+        double realAvgTemp = tripTelemetry.stream()
+                .filter(t -> t.getTemperature() != null)
+                .mapToDouble(SensorTelemetryDto::getTemperature)
+                .average()
+                .orElseGet(() -> {
+                    StorageProfile p = profileRepository.findById(batch.getCategory()).orElse(null);
+                    return p != null ? Math.round(((p.getMinTemp() + p.getMaxTemp()) / 2.0) * 10.0) / 10.0 : 9.5;
+                });
+        realAvgTemp = Math.round(realAvgTemp * 10.0) / 10.0;
+
         // Lưu ngay vào lịch sử chuyến xe thực tế của tài xế
         String completedRoute = resolveBatchRoute(batch);
         Map<String, Object> savedTrip = createTripRecord(
@@ -694,7 +706,7 @@ public class SupplyChainWorkflowController {
                 String.valueOf(batch.getTransportJourney().getOrDefault("departed_at", "05:30")),
                 java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")) + " - Hôm nay",
                 100,
-                9.5,
+                realAvgTemp,
                 "DELIVERED",
                 "Đã đến cổng kho tiếp nhận, chờ KCS kiểm định",
                 block.getCurrentHash(),
@@ -1340,10 +1352,15 @@ public class SupplyChainWorkflowController {
         res.put("storageProfile", profile);
         res.put("telemetryCount", history.size());
         res.put("merkleRoot", merkleRoot);
+        res.put("merkle_root", merkleRoot);
         res.put("merkle_valid", true);
         res.put("ttiScore", aiEvaluation.get("ttiFreshnessScore"));
         res.put("freshness_score", aiEvaluation.get("ttiFreshnessScore"));
+        res.put("remainingShelfLifeHours", aiEvaluation.get("remainingShelfLifeHours"));
+        res.put("remaining_hours", aiEvaluation.get("remainingShelfLifeHours"));
+        res.put("recommendation", aiEvaluation.get("qcRecommendation"));
         res.put("breachCount", aiEvaluation.get("breachSamplesCount"));
+        res.put("violations_count", aiEvaluation.get("breachSamplesCount"));
         res.put("history", history.stream().limit(25).collect(Collectors.toList()));
         res.put("aiTtiEvaluation", aiEvaluation);
         res.put("recentTelemetry", history.stream().limit(25).collect(Collectors.toList()));
@@ -1722,6 +1739,11 @@ public class SupplyChainWorkflowController {
         String batchCode = body.getOrDefault("batchCode", "LOT-FISH-2026-001");
         String reason = body.getOrDefault("reason",
                 "Phát hiện vi phạm chuỗi lạnh / Cảnh báo An toàn Thực phẩm khẩn cấp");
+        String actorName = body.getOrDefault("actorName",
+                body.getOrDefault("inspector", "Trung Tâm Kiểm Soát An Toàn Thực Phẩm (Admin/QC)")).trim();
+        if (actorName.isEmpty()) {
+            actorName = "Trung Tâm Kiểm Soát An Toàn Thực Phẩm (Admin/QC)";
+        }
 
         Map<String, Object> neo4jRecallReport = neo4jService.executeEmergencyRecall(batchCode, reason);
 
@@ -1751,7 +1773,7 @@ public class SupplyChainWorkflowController {
         BlockchainBlock recallBlock = blockchainService.mintBlock(
                 batchCode,
                 "EMERGENCY_RECALL_ISSUED",
-                "Trung Tâm Kiểm Soát An Toàn Thực Phẩm (Admin/QC)",
+                actorName,
                 "ADMIN",
                 Map.of("reason", reason, "blacklistedItemCount", serials.size(), "neo4jExecTimeSec",
                         neo4jRecallReport.get("executionTimeSeconds")),

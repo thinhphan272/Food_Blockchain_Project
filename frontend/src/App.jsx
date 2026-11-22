@@ -1337,8 +1337,12 @@ function MainDashboardLayout() {
   const handleApproveQc = async (decision) => {
     if (!selectedBatch?.batch_code) return;
     try {
+      const inspectorName = currentUser?.fullName
+        ? `${currentUser.fullName} (QA/QC)`
+        : 'Trần Minh Khoa (QA/QC)';
       const res = await approveQcGate(selectedBatch.batch_code, {
         decision,
+        inspector: inspectorName,
         inspectorNotes: qcSignatureNote,
       });
       const newStatus = res.status || (['ACCEPT', 'ACCEPTED', 'APPROVE'].includes(decision) ? 'QC_ACCEPTED' : 'QC_REJECTED');
@@ -1387,7 +1391,10 @@ function MainDashboardLayout() {
     const code = codeToPay || posSerialInput;
     if (!code) return;
     try {
-      const res = await posCheckout(code, activeRole.role);
+      const cashierName = currentUser?.fullName
+        ? `${currentUser.fullName} (${currentUser.username})`
+        : activeRole.role;
+      const res = await posCheckout(code, cashierName);
       setPosCheckoutResult(res);
       if (res.status === 200) {
         setSystemAlert(`POS CHECKOUT THÀNH CÔNG: Tem ${code} đã bán & hủy tem hợp lệ.`);
@@ -1404,7 +1411,10 @@ function MainDashboardLayout() {
   const handleEmergencyRecall = async () => {
     if (!selectedBatch?.batch_code) return;
     try {
-      const res = await triggerEmergencyRecall(selectedBatch.batch_code, recallReason);
+      const actorName = currentUser?.fullName
+        ? `${currentUser.fullName} (${currentUser.role || 'ADMIN'})`
+        : 'Trung Tâm Kiểm Soát An Toàn Thực Phẩm (Admin/QC)';
+      const res = await triggerEmergencyRecall(selectedBatch.batch_code, recallReason, actorName);
       setRecallResult(res);
       setSystemAlert(`ĐÃ KÍCH HOẠT LỆNH THU HỒI KHẨN CẤP TOÀN HỆ THỐNG (${res.executionTimeMs || '<0.02'}s)!`);
       setTimeout(() => setSystemAlert(null), 8000);

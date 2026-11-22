@@ -8,7 +8,7 @@ export default function QcInspectionPage({
   selectedBatch,
   handleRunQcAudit,
   qcAuditResult,
-  calculatedTti = 98.5,
+  calculatedTti = 88.0,
   qcSignatureNote,
   setQcSignatureNote,
   handleApproveQc,
@@ -244,29 +244,57 @@ export default function QcInspectionPage({
                     ).toFixed(1)}
                     %
                   </div>
-                  <div className="text-[10px] text-neutral-400 mt-0.5">Mô hình Arrhenius Ea=50kJ</div>
+                  <div className="text-[10px] text-neutral-400 mt-0.5">
+                    Mô hình Arrhenius Ea={Math.round((qcAuditResult.aiTtiEvaluation?.activationEnergyJPerMol || 68500) / 1000)} kJ/mol
+                  </div>
                 </div>
                 <div className="p-4 rounded-2xl bg-orange-950/[0.02] dark:bg-white/[0.02] border border-orange-950/5 dark:border-orange-500/10">
                   <div className="text-[10.5px] font-bold text-neutral-400 uppercase">Tính toàn vẹn sổ cái</div>
-                  <div className="text-2xl font-extrabold text-emerald-600 mt-1">
-                    {qcAuditResult.merkle_valid ? 'KHỚP 100%' : 'HỢP LỆ'}
+                  <div className={`text-2xl font-extrabold mt-1 ${qcAuditResult.merkle_valid === false ? 'text-red-600' : 'text-emerald-600'}`}>
+                    {qcAuditResult.merkle_valid ? 'KHỚP 100%' : 'KIỂM TRA LẠI'}
                   </div>
-                  <div className="text-[10px] text-neutral-400 mt-0.5">Merkle Tree không bị giả mạo</div>
+                  <div className="text-[10px] text-neutral-400 mt-0.5">Merkle Tree xác thực toàn bộ điểm đo</div>
                 </div>
                 <div className="p-4 rounded-2xl bg-orange-950/[0.02] dark:bg-white/[0.02] border border-orange-950/5 dark:border-orange-500/10">
                   <div className="text-[10.5px] font-bold text-neutral-400 uppercase">Khuyến nghị nhận hàng</div>
-                  <div className="text-base font-extrabold text-emerald-600 mt-2">
-                    {qcAuditResult.recommendation || 'ĐẠT CHUẨN TIẾP NHẬN'}
+                  <div className={`text-sm font-extrabold mt-2 leading-snug ${
+                    Number(qcAuditResult.breachCount ?? qcAuditResult.violations_count ?? 0) > 0 ||
+                    Number(qcAuditResult.freshness_score ?? qcAuditResult.ttiScore ?? calculatedTti) < 50
+                      ? 'text-red-600'
+                      : 'text-emerald-600'
+                  }`}>
+                    {qcAuditResult.recommendation || qcAuditResult.aiTtiEvaluation?.qcRecommendation || 'ĐẠT CHUẨN TIẾP NHẬN'}
                   </div>
                 </div>
               </div>
 
               <div className="p-4 rounded-2xl bg-orange-950/[0.02] dark:bg-white/[0.02] border border-orange-950/5 dark:border-orange-500/10 text-xs leading-relaxed font-mono">
-                <div>Mã băm xác thực sổ cái: {qcAuditResult.merkle_root || 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'}</div>
-                <div className="mt-1">Số vi phạm nhiệt độ trên đường: {qcAuditResult.violations_count || 0} lần</div>
-                <div className="mt-1">Thời gian lưu kệ ước tính: {Math.round(Number(qcAuditResult.remainingShelfLifeHours ?? qcAuditResult.remaining_hours ?? qcAuditResult.shelf_life_hours ?? 144))} giờ</div>
-                <div className="mt-1 text-emerald-600 font-bold">
-                  Trạng thái: Cho phép nhập kho và phân bổ quầy kệ theo chuẩn FEFO.
+                <div>Mã băm xác thực sổ cái: {qcAuditResult.merkleRoot || qcAuditResult.merkle_root || 'Đang đồng bộ Merkle Root'}</div>
+                <div className="mt-1">Số vi phạm nhiệt độ/khí trên đường: {qcAuditResult.breachCount ?? qcAuditResult.violations_count ?? 0} lần</div>
+                <div className="mt-1">
+                  Thời gian lưu kệ ước tính:{' '}
+                  {Math.round(
+                    Number(
+                      qcAuditResult.remainingShelfLifeHours ??
+                        qcAuditResult.aiTtiEvaluation?.remainingShelfLifeHours ??
+                        qcAuditResult.remaining_hours ??
+                        qcAuditResult.shelf_life_hours ??
+                        144
+                    )
+                  )}{' '}
+                  giờ
+                </div>
+                <div className={`mt-1 font-bold ${
+                  Number(qcAuditResult.breachCount ?? qcAuditResult.violations_count ?? 0) > 0 ||
+                  Number(qcAuditResult.freshness_score ?? qcAuditResult.ttiScore ?? calculatedTti) < 50
+                    ? 'text-red-600'
+                    : 'text-emerald-600'
+                }`}>
+                  Trạng thái:{' '}
+                  {Number(qcAuditResult.breachCount ?? qcAuditResult.violations_count ?? 0) > 0 ||
+                  Number(qcAuditResult.freshness_score ?? qcAuditResult.ttiScore ?? calculatedTti) < 50
+                    ? 'Không đạt chuẩn chuỗi lạnh - Cần phát lệnh thu hồi về nông trại.'
+                    : 'Cho phép nhập kho và phân bổ quầy kệ theo chuẩn FEFO.'}
                 </div>
               </div>
             </div>
@@ -296,7 +324,7 @@ export default function QcInspectionPage({
               qcAuditResult?.aiTtiEvaluation?.ttiFreshnessScore ??
               calculatedTti
             );
-            const violationsCount = Number(qcAuditResult?.violations_count || 0);
+            const violationsCount = Number(qcAuditResult?.breachCount ?? qcAuditResult?.violations_count ?? 0);
             const isMerkleFailed = qcAuditResult && qcAuditResult.merkle_valid === false;
             const isSevereDamage = effectiveTti < 50 || violationsCount > 0 || isMerkleFailed || Boolean(selectedBatch?.is_breached);
             const isAlreadyRecalled = String(selectedBatch?.status || '').toUpperCase().includes('RECALL');
@@ -335,7 +363,7 @@ export default function QcInspectionPage({
               qcAuditResult?.aiTtiEvaluation?.ttiFreshnessScore ??
               calculatedTti
             );
-            const violationsCount = Number(qcAuditResult?.violations_count || 0);
+            const violationsCount = Number(qcAuditResult?.breachCount ?? qcAuditResult?.violations_count ?? 0);
             const isMerkleFailed = qcAuditResult && qcAuditResult.merkle_valid === false;
             const isSevereDamage = effectiveTti < 50 || violationsCount > 0 || isMerkleFailed || Boolean(selectedBatch?.is_breached);
             const isAlreadyRecalled = String(selectedBatch?.status || '').toUpperCase().includes('RECALL');

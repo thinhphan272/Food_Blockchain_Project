@@ -537,7 +537,7 @@ export default function PublicConsumerTracePage() {
                   : 'CHƯA LÊN KỆ'}
               </div>
               <div className="text-[11.5px] text-neutral-400 mt-1">
-                {isStockedOnShelf ? 'Độ tươi ngon tối ưu' : 'Đang lưu kho ban đầu tại nông trại'}
+                {ai.qcRecommendation || (isStockedOnShelf ? 'Đạt chuẩn phân phối chuỗi lạnh' : 'Đang lưu kho ban đầu tại nông trại')}
               </div>
             </div>
           </div>
@@ -604,14 +604,14 @@ export default function PublicConsumerTracePage() {
                         </span>
                       </div>
                       <span className="text-[11px] font-mono text-neutral-400">
-                        {blk.timestamp ? new Date(blk.timestamp).toLocaleString('vi-VN') : '14/11/2026'}
+                        {blk.timestamp ? new Date(blk.timestamp).toLocaleString('vi-VN') : '—'}
                       </span>
                     </div>
                     <div className="mt-2 text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
                       {stage.description}
                     </div>
                     <div className="mt-2 flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-neutral-400">
-                      <span className="truncate max-w-[280px]">Hash: {blk.current_hash || blk.currentHash || '0000a98b47...'}</span>
+                      <span className="truncate max-w-[280px]">Hash: {blk.current_hash || blk.currentHash || 'Đang chờ đồng bộ'}</span>
                       <span>&bull;</span>
                       <span className="text-[#F95716] font-sans font-semibold">Tác nhân ký: {stage.signer}</span>
                     </div>

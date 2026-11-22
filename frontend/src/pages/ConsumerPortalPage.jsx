@@ -781,10 +781,26 @@ export default function ConsumerPortalPage({
                   {/* Chỉ số TTI */}
                   <div className="p-4 rounded-2xl bg-neutral-50/70 dark:bg-white/[0.02] border border-orange-950/5 dark:border-white/5 flex flex-col items-center justify-between text-center">
                     <span className="text-[10.5px] font-bold text-neutral-400 uppercase tracking-wider block">Chỉ số TTI</span>
-                    <span className="text-lg sm:text-xl font-black text-emerald-600 dark:text-emerald-400 my-1 block">
-                      {liveTraceDetails?.aiFreshness?.freshnessGrade || '100% Tươi'}
-                    </span>
-                    <span className="text-[10px] text-neutral-500">Đạt chuẩn chất lượng</span>
+                    {(() => {
+                      const ttiScore =
+                        liveTraceDetails?.aiFreshnessEvaluation?.ttiFreshnessScore ??
+                        activeBatchData?.qc_inspection?.ttiFreshnessScore ??
+                        activeBatchData?.qcInspection?.ttiFreshnessScore ??
+                        null;
+                      const isRecalled = String(activeBatchData.status || '').toUpperCase().includes('RECALL');
+                      return (
+                        <>
+                          <span className={`text-lg sm:text-xl font-black my-1 block ${isRecalled ? 'text-red-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                            {ttiScore != null ? `${Number(ttiScore).toFixed(1)}% Tươi` : 'Đang tính TTI...'}
+                          </span>
+                          <span className="text-[10px] text-neutral-500 line-clamp-1">
+                            {isRecalled
+                              ? 'Cảnh báo thu hồi'
+                              : (liveTraceDetails?.aiFreshnessEvaluation?.qcRecommendation || 'Đạt chuẩn chất lượng')}
+                          </span>
+                        </>
+                      );
+                    })()}
                   </div>
 
                   {/* Nhiệt độ chuẩn */}
@@ -886,7 +902,19 @@ export default function ConsumerPortalPage({
                           <span className="font-extrabold text-[#1A1A1A] dark:text-white text-xs">
                             Nghiệm thu KCS & Trưng bày quầy kệ FEFO siêu thị
                           </span>
-                          <span className="text-[10.5px] font-mono text-emerald-600 dark:text-emerald-400 font-bold">100% Đạt Chuẩn</span>
+                          <span className={`text-[10.5px] font-mono font-bold ${
+                            String(activeBatchData.status || '').toUpperCase().includes('RECALL')
+                              ? 'text-red-600'
+                              : ['QC_ACCEPTED', 'ON_SHELF', 'SOLD'].includes(String(activeBatchData.status || '').toUpperCase())
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-600'
+                          }`}>
+                            {String(activeBatchData.status || '').toUpperCase().includes('RECALL')
+                              ? 'Đã Thu Hồi'
+                              : ['QC_ACCEPTED', 'ON_SHELF', 'SOLD'].includes(String(activeBatchData.status || '').toUpperCase())
+                              ? 'Đã Kiểm Định Đạt Chuẩn'
+                              : 'Đang Chờ Kiểm Định'}
+                          </span>
                         </div>
                         <p className="text-neutral-600 dark:text-neutral-400 text-[11px] leading-relaxed">
                           KCS đối soát chỉ số độ tươi Arrhenius TTI, chấp thuận nhập kho và xếp lên quầy kệ bán lẻ Co.opmart theo thứ tự ưu tiên hạn sử dụng.
@@ -1055,7 +1083,12 @@ export default function ConsumerPortalPage({
                     </span>
                   </div>
                   <div className="p-2.5 rounded-xl bg-white dark:bg-black/30 border border-neutral-200/60 dark:border-white/5 font-mono text-[10px] text-neutral-500 dark:text-neutral-400 break-all">
-                    Tx: {liveTraceDetails?.blockchainIntegrity?.latestBlockHash || `0x8a9f...${activeBatchData.batch_code.slice(-6)}`}
+                    Tx: {liveTraceDetails?.blockchainVerification?.latestHash ||
+                      (liveTraceDetails?.blockchainLedger?.length > 0
+                        ? (liveTraceDetails.blockchainLedger[liveTraceDetails.blockchainLedger.length - 1]?.currentHash ||
+                           liveTraceDetails.blockchainLedger[liveTraceDetails.blockchainLedger.length - 1]?.current_hash)
+                        : null) ||
+                      'Đang đồng bộ sổ cái ECDSA...'}
                   </div>
                 </div>
               </div>

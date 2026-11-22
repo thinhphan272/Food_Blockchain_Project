@@ -158,7 +158,7 @@ export default function BatchesPage({
 
   const totalSoldRevenue = useMemo(() => {
     return soldBatches.reduce((acc, b) => {
-      const price = Number(b.unit_price || b.unitPrice || 45000);
+      const price = Number(b.unit_price || b.unitPrice || 65000);
       const count = Number(b.unit_count || b.unitCount || (b.item_qr_serials?.length) || 100);
       return acc + (price * count);
     }, 0);
@@ -1126,7 +1126,7 @@ export default function BatchesPage({
                                   <span>Quy cách: {item.weight_kg || item.weightKg || 0.5} kg</span>
                                   <span>&bull;</span>
                                   <span className="font-semibold text-neutral-600 dark:text-neutral-400">
-                                    {Number(item.price || 45000).toLocaleString('vi-VN')} đ
+                                    {Number(item.price || 65000).toLocaleString('vi-VN')} đ
                                   </span>
                                 </div>
                               </div>

@@ -282,8 +282,8 @@ export const traceByCode = async (code) => {
   return res.data;
 };
 
-export const triggerEmergencyRecall = async (batchCode, reason) => {
-  const res = await apiClient.post('/admin/recall', { batchCode, reason });
+export const triggerEmergencyRecall = async (batchCode, reason, actorName) => {
+  const res = await apiClient.post('/admin/recall', { batchCode, reason, actorName });
   return res.data;
 };
 
