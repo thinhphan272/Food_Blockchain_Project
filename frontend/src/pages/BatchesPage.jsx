@@ -16,6 +16,7 @@ import {
   X,
   Camera,
   ShoppingCart,
+  Sparkles,
 } from '../components/MomentumIcons';
 import { posCheckoutWithRedlock, getBatchScanHistory, confirmRecallByProducer } from '../services/api';
 
@@ -25,6 +26,8 @@ export default function BatchesPage({
   currentUser,
   handleCreateBatch,
   handleUpdateBatch,
+  newBatchCode,
+  setNewBatchCode,
   newBatchCategory,
   setNewBatchCategory,
   newBatchName,
@@ -49,8 +52,8 @@ export default function BatchesPage({
   const CARD =
     'rounded-[28px] border border-orange-950/5 bg-white p-6 shadow-[0_8px_30px_rgb(0,0,0,0.04)] dark:border-orange-500/10 dark:bg-[#1C140F]';
 
-  const CURRENT_WIFI_LAN_IP = '192.168.1.130';
-  const DEFAULT_PUBLIC_TUNNEL_URL = 'https://davis-conversation-circuits-shipments.trycloudflare.com';
+  const CURRENT_WIFI_LAN_IP = '192.168.1.17';
+  const DEFAULT_PUBLIC_TUNNEL_URL = 'https://scholar-technological-nokia-replied.trycloudflare.com';
 
   const [lanIp, setLanIp] = useState(() => {
     // 1. Nếu đang truy cập qua domain trycloudflare.com thì dùng ngay window.location.origin
@@ -1379,8 +1382,49 @@ export default function BatchesPage({
                 </div>
               </div>
 
-              {/* Thông tin sản phẩm */}
+              {/* Thông tin sản phẩm & Mã lô */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="sm:col-span-2">
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-bold text-neutral-500">
+                      Mã định danh lô hàng (Batch Code) *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const prefixes = {
+                          VEG_FRUIT: 'LOT-VEG-2026-',
+                          CHILLED_MEAT: 'LOT-MEAT-2026-',
+                          FRESH_SEAFOOD: 'LOT-SEA-2026-',
+                          DAIRY_PROD: 'LOT-DAIRY-2026-',
+                          FROZEN_FOOD: 'LOT-FROZEN-2026-',
+                          DELI_READY: 'LOT-DELI-2026-',
+                        };
+                        const prefix = prefixes[newBatchCategory] || 'LOT-NEW-2026-';
+                        const rand = Math.floor(100 + Math.random() * 900);
+                        if (setNewBatchCode) {
+                          setNewBatchCode(`${prefix}${rand}`);
+                        }
+                      }}
+                      className="text-[11px] font-bold text-[#F95716] hover:underline cursor-pointer flex items-center gap-1"
+                    >
+                      <Sparkles size={13} />
+                      Tự sinh mã chuẩn
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    value={newBatchCode || ''}
+                    onChange={(e) => setNewBatchCode && setNewBatchCode(e.target.value.toUpperCase())}
+                    placeholder="Ví dụ: LOT-VEG-2026-999"
+                    className="w-full rounded-2xl border border-orange-950/10 bg-orange-950/[0.02] p-3 text-xs font-mono font-bold text-[#F95716] dark:border-orange-500/10 dark:bg-white/[0.02] focus:outline-none focus:border-[#F95716]"
+                  />
+                  <span className="text-[10px] text-neutral-400 mt-1 block">
+                    Định dạng khuyến nghị: LOT-[NGÀNH HÀNG]-[NĂM]-[SỐ HIỆU] (VD theo kịch bản: LOT-VEG-2026-999)
+                  </span>
+                </div>
+
                 <div>
                   <label className="text-xs font-bold text-neutral-500 block mb-1">Tên sản phẩm *</label>
                   <input
@@ -1486,7 +1530,45 @@ export default function BatchesPage({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
+            <div className="lg:col-span-1">
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-bold text-neutral-500">
+                  Mã Lô Hàng *
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const prefixes = {
+                      VEG_FRUIT: 'LOT-VEG-2026-',
+                      CHILLED_MEAT: 'LOT-MEAT-2026-',
+                      FRESH_SEAFOOD: 'LOT-SEA-2026-',
+                      DAIRY_PROD: 'LOT-DAIRY-2026-',
+                      FROZEN_FOOD: 'LOT-FROZEN-2026-',
+                      DELI_READY: 'LOT-DELI-2026-',
+                    };
+                    const prefix = prefixes[newBatchCategory] || 'LOT-NEW-2026-';
+                    const rand = Math.floor(100 + Math.random() * 900);
+                    if (setNewBatchCode) {
+                      setNewBatchCode(`${prefix}${rand}`);
+                    }
+                  }}
+                  className="text-[10px] text-[#F95716] hover:underline cursor-pointer font-bold flex items-center gap-0.5"
+                  title="Tự động sinh mã chuẩn"
+                >
+                  <Sparkles size={11} />
+                  Gợi ý
+                </button>
+              </div>
+              <input
+                type="text"
+                required
+                value={newBatchCode || ''}
+                onChange={(e) => setNewBatchCode && setNewBatchCode(e.target.value.toUpperCase())}
+                placeholder="VD: LOT-VEG-2026-999"
+                className="w-full rounded-2xl border border-orange-950/10 bg-orange-950/[0.02] p-3 text-xs font-mono font-bold text-[#F95716] focus:outline-none focus:border-[#F95716] dark:border-orange-500/10 dark:bg-white/[0.02]"
+              />
+            </div>
             <div>
               <label className="text-xs font-bold text-neutral-500 block mb-1.5">
                 Tên sản phẩm *

@@ -100,7 +100,14 @@ public class SupplyChainWorkflowController {
     @PostMapping("/batches")
     public ResponseEntity<?> createPolymorphicBatch(@RequestBody Map<String, Object> body) {
         String batchCode = String.valueOf(body.getOrDefault("batch_code",
-                body.getOrDefault("batchCode", "LOT-NEW-" + (System.currentTimeMillis() % 10000))));
+                body.getOrDefault("batchCode", "LOT-NEW-" + (System.currentTimeMillis() % 10000)))).trim();
+
+        if (blockchainService.findBatchByCode(batchCode).isPresent()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "DUPLICATE_BATCH_CODE",
+                    "message", "Mã lô hàng '" + batchCode + "' đã tồn tại trên Sổ cái Blockchain! Vui lòng nhập mã lô khác."));
+        }
         String productName = String
                 .valueOf(body.getOrDefault("product_name", body.getOrDefault("productName", "Thực phẩm Tươi sống")));
         String category = String.valueOf(body.getOrDefault("category", body.getOrDefault("categoryCode", "VEG_FRUIT")))

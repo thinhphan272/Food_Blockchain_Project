@@ -384,6 +384,7 @@ function MainDashboardLayout() {
   const [systemAlert, setSystemAlert] = useState(null);
 
   // Batch creation form: Để trống hoàn toàn ban đầu
+  const [newBatchCode, setNewBatchCode] = useState('');
   const [newBatchCategory, setNewBatchCategory] = useState('VEG_FRUIT');
   const [newBatchName, setNewBatchName] = useState('');
   const [newBatchFarm, setNewBatchFarm] = useState('');
@@ -1139,7 +1140,19 @@ function MainDashboardLayout() {
 
   const handleCreateBatch = async (e) => {
     e.preventDefault();
+    const prefixMap = {
+      VEG_FRUIT: 'LOT-VEG-2026-',
+      CHILLED_MEAT: 'LOT-MEAT-2026-',
+      FRESH_SEAFOOD: 'LOT-SEA-2026-',
+      DAIRY_PROD: 'LOT-DAIRY-2026-',
+      FROZEN_FOOD: 'LOT-FROZEN-2026-',
+      DELI_READY: 'LOT-DELI-2026-',
+    };
+    const defaultPrefix = prefixMap[newBatchCategory] || 'LOT-NEW-2026-';
+    const finalBatchCode = newBatchCode.trim() || `${defaultPrefix}${Math.floor(100 + Math.random() * 900)}`;
+
     const payload = {
+      batchCode: finalBatchCode,
       categoryCode: newBatchCategory,
       productName: newBatchName.trim(),
       farmOrigin: newBatchFarm.trim(),
@@ -1151,9 +1164,10 @@ function MainDashboardLayout() {
       const created = await createFoodBatch(payload);
       setSystemAlert({
         type: 'success',
-        message: `Tạo thành công Lô hàng ${created.batch_code} (${created.product_name}) & Đúc Genesis Block #0!`,
+        message: `Tạo thành công Lô hàng ${created.batch_code || finalBatchCode} (${created.product_name}) & Đúc Genesis Block #0!`,
       });
       setTimeout(() => setSystemAlert(null), 6000);
+      setNewBatchCode('');
       setNewBatchName('');
       setNewBatchFarm('');
       setNewBatchWeight('');
@@ -1679,6 +1693,8 @@ function MainDashboardLayout() {
               currentUser={currentUser}
               handleCreateBatch={handleCreateBatch}
               handleUpdateBatch={handleUpdateBatch}
+              newBatchCode={newBatchCode}
+              setNewBatchCode={setNewBatchCode}
               newBatchCategory={newBatchCategory}
               setNewBatchCategory={setNewBatchCategory}
               newBatchName={newBatchName}
