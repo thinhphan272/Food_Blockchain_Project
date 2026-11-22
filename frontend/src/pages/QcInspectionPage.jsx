@@ -264,7 +264,7 @@ export default function QcInspectionPage({
               <div className="p-4 rounded-2xl bg-orange-950/[0.02] dark:bg-white/[0.02] border border-orange-950/5 dark:border-orange-500/10 text-xs leading-relaxed font-mono">
                 <div>Mã băm xác thực sổ cái: {qcAuditResult.merkle_root || 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'}</div>
                 <div className="mt-1">Số vi phạm nhiệt độ trên đường: {qcAuditResult.violations_count || 0} lần</div>
-                <div className="mt-1">Thời gian lưu kệ ước tính: {qcAuditResult.shelf_life_hours || 144} giờ</div>
+                <div className="mt-1">Thời gian lưu kệ ước tính: {Math.round(Number(qcAuditResult.remainingShelfLifeHours ?? qcAuditResult.remaining_hours ?? qcAuditResult.shelf_life_hours ?? 144))} giờ</div>
                 <div className="mt-1 text-emerald-600 font-bold">
                   Trạng thái: Cho phép nhập kho và phân bổ quầy kệ theo chuẩn FEFO.
                 </div>

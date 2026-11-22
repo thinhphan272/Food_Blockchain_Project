@@ -533,7 +533,7 @@ export default function PublicConsumerTracePage() {
               </div>
               <div className="text-2xl font-extrabold mt-2 text-[#1A1A1A] dark:text-[#F5F5F5]">
                 {isStockedOnShelf
-                  ? (ai.remaining_shelf_life_hours ? `${ai.remaining_shelf_life_hours} Giờ` : '144 Giờ')
+                  ? `${Math.round(Number(ai.remainingShelfLifeHours ?? ai.remaining_shelf_life_hours ?? ai.remainingHours ?? (profile.shelf_life_days ? profile.shelf_life_days * 24 : 144)))} Giờ`
                   : 'CHƯA LÊN KỆ'}
               </div>
               <div className="text-[11.5px] text-neutral-400 mt-1">

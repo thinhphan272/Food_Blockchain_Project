@@ -1487,6 +1487,12 @@ public class SupplyChainWorkflowController {
         FoodBatchDocument batch = batchOpt.get();
         String shelfName = String
                 .valueOf(body.getOrDefault("shelfName", "Kệ Lạnh Thông Minh FEFO #" + batch.getCategory()));
+        String staffName = String
+                .valueOf(body.getOrDefault("staffName", body.getOrDefault("operatorName", "Trần Thị Mai"))).trim();
+        if (staffName.isEmpty()) {
+            staffName = "Trần Thị Mai";
+        }
+        String actorDisplay = staffName + " (Kệ hàng " + shelfName + ")";
 
         StorageProfile profile = profileRepository.findById(batch.getCategory()).orElse(null);
         List<SensorTelemetryDto> history = cassandraService.getTelemetryByBatch(batchCode);
@@ -1513,9 +1519,9 @@ public class SupplyChainWorkflowController {
         BlockchainBlock shelfBlock = blockchainService.mintBlock(
                 batchCode,
                 "SHELF_STOCKED_FEFO_ACTIVE",
-                "Nhân viên Kệ hàng (" + shelfName + ")",
+                actorDisplay,
                 "SHELF_OPERATOR",
-                Map.of("shelfName", shelfName, "remainingShelfLifeHours", remHours, "stockedItemCount", serials.size()),
+                Map.of("shelfName", shelfName, "staffName", staffName, "remainingShelfLifeHours", remHours, "stockedItemCount", serials.size()),
                 cassandraService.buildMerkleLeavesForBatch(batchCode));
 
         // Phát sự kiện đồng bộ toàn hệ thống qua WebSocket để Quản lý Kệ, POS, Admin tự
@@ -1548,9 +1554,12 @@ public class SupplyChainWorkflowController {
         String cashierId = body.getOrDefault("cashierId", "CASHIER-POS-01");
 
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByQrOrSerial(serialCode);
+        Optional<FoodBatchDocument.ItemQrSerial> itemOpt = blockchainService.findItemSerial(serialCode);
         String batchCode = batchOpt.map(FoodBatchDocument::getBatchCode).orElse("LOT-VEG-2026-001");
         String productName = batchOpt.map(FoodBatchDocument::getProductName).orElse("Sản phẩm Siêu thị");
-        double price = batchOpt.map(b -> b.getUnitPrice() != null ? b.getUnitPrice() : 45000.0).orElse(45000.0);
+        double price = itemOpt.map(FoodBatchDocument.ItemQrSerial::getPrice)
+                .filter(p -> p != null && p > 0)
+                .orElseGet(() -> batchOpt.map(b -> b.getUnitPrice() != null ? b.getUnitPrice() : 65000.0).orElse(65000.0));
 
         Map<String, Object> posResult = redisService.processPosCheckoutWithRedlock(
                 serialCode, batchCode, productName, price, cashierId);

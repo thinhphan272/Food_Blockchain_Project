@@ -885,11 +885,11 @@ export function SupplyChainGraphView({ batch = {}, stages = [], latestTelemetry 
       name: 'Kệ Hàng Thông Minh FEFO',
       desc: isRecalled
         ? 'Đình chỉ nhập kệ • Toàn bộ tem niêm phong số đã bị hủy (SEAL_VOID)'
-        : isOnShelf
-        ? 'Đã lên quầy kệ • Sắp xếp tối ưu hạn dùng'
+        : isOnShelf || isSold
+        ? 'Đã hoàn tất lên quầy kệ • Sắp xếp tối ưu hạn dùng FEFO'
         : 'Chờ phân luồng nhập quầy kệ',
-      status: isRecalled ? 'BLOCKED' : isSold ? 'COMPLETED' : isOnShelf ? 'ACTIVE' : 'PENDING',
-      time: isRecalled ? 'Đã hủy' : isOnShelf ? 'Đang trên quầy' : 'Chờ xếp kệ',
+      status: isRecalled ? 'BLOCKED' : (isOnShelf || isSold) ? 'COMPLETED' : 'PENDING',
+      time: isRecalled ? 'Đã hủy' : (isOnShelf || isSold) ? 'Đã xếp kệ' : 'Chờ xếp kệ',
     },
     {
       id: 5,
@@ -897,10 +897,12 @@ export function SupplyChainGraphView({ batch = {}, stages = [], latestTelemetry 
       desc: isRecalled
         ? 'Đã đưa vào Redis Blacklist • Khóa quẹt mã thanh toán trên toàn hệ thống'
         : isSold
-        ? 'Đã thanh toán & Hủy tem niêm phong số'
+        ? 'Đã hoàn tất thanh toán & Hủy tem niêm phong số'
+        : isOnShelf
+        ? 'Đang mở bán tại quầy kệ • Sẵn sàng quét mã thanh toán POS'
         : 'Sẵn sàng phục vụ người tiêu dùng',
-      status: isRecalled ? 'BLOCKED' : isSold ? 'COMPLETED' : 'PENDING',
-      time: isRecalled ? 'Khóa POS' : isSold ? 'Đã bán' : 'Sẵn sàng',
+      status: isRecalled ? 'BLOCKED' : isSold ? 'COMPLETED' : isOnShelf ? 'ACTIVE' : 'PENDING',
+      time: isRecalled ? 'Khóa POS' : isSold ? 'Đã bán hết' : isOnShelf ? 'Sẵn sàng bán' : 'Sẵn sàng',
     },
   ];
 

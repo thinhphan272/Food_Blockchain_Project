@@ -242,17 +242,20 @@ public class CassandraTelemetryService {
         dto.setLatitude(doc.get("latitude") instanceof Number n ? n.doubleValue() : 0.0);
         dto.setLongitude(doc.get("longitude") instanceof Number n ? n.doubleValue() : 0.0);
         Object recordedAt = doc.get("recorded_at");
+        Instant parsedTs = Instant.now();
         if (recordedAt instanceof Date d) {
-            dto.setTimestamp(d.toInstant());
+            parsedTs = d.toInstant();
         } else if (recordedAt instanceof String s) {
             try {
-                dto.setTimestamp(Instant.parse(s));
+                parsedTs = Instant.parse(s);
             } catch (Exception e) {
-                dto.setTimestamp(Instant.now());
+                parsedTs = Instant.now();
             }
-        } else {
-            dto.setTimestamp(Instant.now());
         }
+        if (parsedTs.isBefore(Instant.parse("2020-01-01T00:00:00Z"))) {
+            parsedTs = Instant.now();
+        }
+        dto.setTimestamp(parsedTs);
         return dto;
     }
 

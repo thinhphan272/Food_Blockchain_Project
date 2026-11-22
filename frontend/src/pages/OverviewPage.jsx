@@ -796,13 +796,7 @@ export default function OverviewPage({
                   <Box size={14} className="text-cyan-500" />
                 </div>
                 <div className="mt-2 text-lg font-black text-[#1A1A1A] dark:text-[#F5F5F5]">
-                  {isMovingOrDone
-                    ? `${Number(
-                        latestTelemetry?.weight_kg && Number(latestTelemetry.weight_kg) > 50
-                          ? latestTelemetry.weight_kg
-                          : selectedWeightKg
-                      ).toFixed(1)} kg`
-                    : `${Number(selectedWeightKg || 500).toFixed(0)} kg`}
+                  {`${Number(selectedWeightKg || 500).toFixed(0)} kg`}
                 </div>
               </div>
 

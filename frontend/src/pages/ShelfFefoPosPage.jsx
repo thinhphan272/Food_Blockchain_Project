@@ -121,15 +121,21 @@ export default function ShelfFefoPosPage({
       );
       if (item) {
         const isSold = String(item.status || '').toUpperCase().includes('SOLD') || String(item.status || '').toUpperCase().includes('VOID');
+        const rawWeight = item.weight_kg ?? item.weightKg ?? b.unit_weight_kg ?? b.unitWeightKg ?? 0.5;
+        const rawPrice = item.price ?? item.unit_price ?? b.unit_price ?? b.unitPrice ?? 65000;
+        const formattedPrice = typeof rawPrice === 'number'
+          ? `${rawPrice.toLocaleString('vi-VN')} đ`
+          : String(rawPrice).includes('đ') ? rawPrice : `${rawPrice} đ`;
+
         return {
           serialCode: item.serial_code || item.serialCode || targetCode,
           productName: b.product_name || b.productName,
           category: b.category,
           farmName: b.farm_name || b.farmName,
           batchCode: b.batch_code,
-          weightKg: b.weight_per_package_kg || (b.total_weight_kg ? (b.total_weight_kg / 50).toFixed(1) : '0.5'),
-          unit: b.package_unit || 'Khay đóng gói',
-          price: b.category === 'MEAT_POULTRY' ? '85,000 đ' : b.category === 'SEAFOOD' ? '120,000 đ' : '45,000 đ',
+          weightKg: typeof rawWeight === 'number' ? `${rawWeight} kg` : `${rawWeight}`,
+          unit: item.package_unit || b.package_unit || 'Khay bán lẻ',
+          price: formattedPrice,
           isSold: isSold,
           itemStatus: item.status || (isSold ? 'SOLD_SEAL_VOID' : 'ACTIVE_UNSOLD'),
           batch: b,
@@ -170,7 +176,7 @@ export default function ShelfFefoPosPage({
         batchCode: parts.slice(0, 5).join('-').replace('QR-ITEM-', 'LOT-'),
         weightKg: '0.5',
         unit: 'Khay định lượng',
-        price: '45,000 đ',
+        price: '65,000 đ',
         isSold: false,
         itemStatus: 'ACTIVE_UNSOLD',
         isFallback: true,

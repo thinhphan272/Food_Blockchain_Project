@@ -376,6 +376,11 @@ public class MqttIngestionService implements MqttCallback {
             telemetry.setLatitude(pos[0]);
             telemetry.setLongitude(pos[1]);
 
+            // Chuẩn hóa thời gian thực tế: ESP32 gửi millis() nếu không có NTP, Jackson dễ parse thành epoch 1970
+            if (telemetry.getTimestamp() == null || telemetry.getTimestamp().isBefore(Instant.parse("2020-01-01T00:00:00Z"))) {
+                telemetry.setTimestamp(Instant.now());
+            }
+
             evaluateAndEnforceThresholds(telemetry);
         } catch (Exception e) {
             log.error("[MQTT] Failed to parse incoming telemetry: {}", e.getMessage());

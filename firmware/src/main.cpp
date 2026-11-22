@@ -451,7 +451,7 @@ void loop() {
     int rawW = analogRead(PIN_POT_WEIGHT);
     // Tải trọng xe tải thùng lạnh: thang đo 0 - 2,000 kg (0 - 2 tấn)
     float weight = (rawW / 4095.0) * 2000.0;
-    if (weight < 50.0) weight = 600.0; // Mặc định tải trọng tiêu chuẩn 600kg nếu chưa xoay chiết áp
+    if (weight < 50.0) weight = 500.0; // Tải trọng tiêu chuẩn nếu chưa xoay chiết áp
     bool doorOpen = (digitalRead(PIN_SW_DOOR) == LOW);
     bool relayOn = (digitalRead(PIN_RELAY) == HIGH);
 
@@ -600,7 +600,7 @@ void loop() {
     doc["door_open"] = doorOpen;
     doc["relay_cooling"] = relayOn;
     doc["is_breached"] = isBreached;
-    doc["timestamp"] = (unsigned long)millis();
+    doc["uptime_ms"] = (unsigned long)millis();
 
     if (isNetworkDown) {
       doc["buffered"] = true;

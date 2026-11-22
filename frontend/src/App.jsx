@@ -1366,7 +1366,8 @@ function MainDashboardLayout() {
   const handleStockShelf = async () => {
     if (!selectedBatch?.batch_code) return;
     try {
-      await stockShelfFefo(selectedBatch.batch_code, 'KE-THUC-PHAM-A1');
+      const staffName = currentUser?.fullName || 'Trần Thị Mai';
+      await stockShelfFefo(selectedBatch.batch_code, 'KE-THUC-PHAM-A1', staffName);
       setSelectedBatch((prev) => prev ? { ...prev, status: 'ON_SHELF' } : prev);
       setSystemAlert({
         type: 'success',
@@ -1476,12 +1477,22 @@ function MainDashboardLayout() {
     (maxAllowedGas > 0 && currentGas > maxAllowedGas)
   );
 
-  let calculatedTti = 98.5;
-  calculatedTti -= Math.min(30, breachCount * 2.0);
-  if (isCurrentBreached) {
-    if (currentTemp > maxAllowedTemp) calculatedTti -= (currentTemp - maxAllowedTemp) * 1.8;
-    if (currentTemp < minAllowedTemp && currentCategory === 'VEG_FRUIT') calculatedTti -= (minAllowedTemp - currentTemp) * 2.5;
-    if (currentGas > maxAllowedGas) calculatedTti -= ((currentGas - maxAllowedGas) / maxAllowedGas) * 16;
+  // Lấy chỉ số TTI thật từ Sổ cái Blockchain / Báo cáo kiểm định QC nếu lô hàng đã qua kiểm định
+  const realBatchTti =
+    selectedBatch?.qc_inspection?.ttiFreshnessScore ??
+    selectedBatch?.qcInspection?.ttiFreshnessScore ??
+    selectedBatch?.qc_inspection?.ttiScore ??
+    selectedBatch?.qcInspection?.ttiScore ??
+    null;
+
+  let calculatedTti = realBatchTti != null ? Number(realBatchTti) : 88.0;
+  if (realBatchTti == null) {
+    calculatedTti -= Math.min(30, breachCount * 2.0);
+    if (isCurrentBreached) {
+      if (currentTemp > maxAllowedTemp) calculatedTti -= (currentTemp - maxAllowedTemp) * 1.8;
+      if (currentTemp < minAllowedTemp && currentCategory === 'VEG_FRUIT') calculatedTti -= (minAllowedTemp - currentTemp) * 2.5;
+      if (currentGas > maxAllowedGas) calculatedTti -= ((currentGas - maxAllowedGas) / maxAllowedGas) * 16;
+    }
   }
   calculatedTti = Math.max(30.0, Math.min(100.0, Math.round(calculatedTti * 10) / 10));
 

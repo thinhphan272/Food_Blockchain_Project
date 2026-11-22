@@ -39,8 +39,10 @@ export default function MetricCardsGrid({
       : 500.0;
 
   const displayWeight =
-    isLive && latestTelemetry?.weight_kg && Number(latestTelemetry.weight_kg) > 50
-      ? Number(latestTelemetry.weight_kg)
+    selectedBatch?.total_weight_kg && Number(selectedBatch.total_weight_kg) > 0
+      ? Number(selectedBatch.total_weight_kg)
+      : selectedBatch?.weight_kg && Number(selectedBatch.weight_kg) > 0
+      ? Number(selectedBatch.weight_kg)
       : (Number(batchWeight) || 500.0);
 
   const safeDisplayWeight = Number(displayWeight) || 500.0;

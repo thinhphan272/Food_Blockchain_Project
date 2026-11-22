@@ -252,8 +252,8 @@ export const approveQcGate = async (batchCode, payload) => {
 };
 
 // 6. Shelf Allocation & POS Checkout
-export const stockShelfFefo = async (batchCode, shelfName) => {
-  const res = await apiClient.post(`/shelf/stock/${batchCode}`, { shelfName });
+export const stockShelfFefo = async (batchCode, shelfName, staffName) => {
+  const res = await apiClient.post(`/shelf/stock/${batchCode}`, { shelfName, staffName });
   return res.data;
 };
 
