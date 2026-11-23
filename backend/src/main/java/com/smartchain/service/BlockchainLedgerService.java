@@ -21,10 +21,12 @@ import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
+import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.spec.ECGenParameterSpec;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.time.Instant;
 import java.util.*;
@@ -34,8 +36,10 @@ import java.util.stream.Collectors;
 
 /**
  * MongoDB Polyglot Service:
- * 1. Collection `food_batches`: Lưu trữ Document Đa hình (Polymorphic Schema) cho 6 ngành hàng.
- * 2. Collection `blockchain_ledger`: Sổ cái Bất biến SHA-256 + Merkle Tree + Chữ ký số Bất đối xứng ECDSA (SHA256withECDSA).
+ * 1. Collection `food_batches`: Lưu trữ Document Đa hình (Polymorphic Schema)
+ * cho 6 ngành hàng.
+ * 2. Collection `blockchain_ledger`: Sổ cái Bất biến SHA-256 + Merkle Tree +
+ * Chữ ký số Bất đối xứng ECDSA (SHA256withECDSA).
  */
 @Service
 public class BlockchainLedgerService {
@@ -47,6 +51,7 @@ public class BlockchainLedgerService {
     private final Map<String, FoodBatchDocument.ItemQrSerial> qrSerialIndex = new ConcurrentHashMap<>();
     private final List<BlockchainBlock> ledgerCollection = new CopyOnWriteArrayList<>();
     private final List<Map<String, Object>> dynamicCompletedTrips = new CopyOnWriteArrayList<>();
+    private final Map<String, List<Map<String, Object>>> consumerHistoryStore = new ConcurrentHashMap<>();
 
     // Hệ thống PKI Bất đối xứng ECDSA (secp256r1 / prime256v1) cho các Actor
     private final Map<String, KeyPair> actorKeyPairs = new ConcurrentHashMap<>();
@@ -56,6 +61,10 @@ public class BlockchainLedgerService {
 
     @Value("${MONGO_DATABASE:supermarket_mongo}")
     private String mongoDbName;
+
+    public boolean isLiveConnected() {
+        return mongoClient != null;
+    }
 
     // 1. Food Batches Operations
     @SuppressWarnings("unchecked")
@@ -69,18 +78,31 @@ public class BlockchainLedgerService {
         b.setCategory(doc.getString("category"));
         b.setStatus(doc.getString("status"));
         b.setFarmName(doc.getString("farm_name"));
-        b.setUnitCount(doc.getInteger("unit_count", 100));
+        b.setCreatedBy(doc.getString("created_by"));
+        b.setUnitCount(doc.getInteger("unit_count", 0));
         b.setUnitWeightKg(doc.get("unit_weight_kg") instanceof Number n ? n.doubleValue() : 0.5);
-        b.setUnitPrice(doc.get("unit_price") instanceof Number n ? n.doubleValue() : 65000.0);
-        b.setPackageCount(doc.get("package_count") instanceof Number n ? n.intValue() : 50);
-        b.setWeightPerPackageKg(doc.get("weight_per_package_kg") instanceof Number n ? n.doubleValue() : 10.0);
-        b.setPackageUnit(doc.getString("package_unit") != null ? doc.getString("package_unit") : "Thùng carton tiêu chuẩn");
-        b.setUnitsPerPackage(doc.get("units_per_package") instanceof Number n ? n.intValue() : 20);
-        b.setTotalWeightKg(doc.get("total_weight_kg") instanceof Number n ? n.doubleValue() : 500.0);
+        double docUnitPrice = doc.get("unit_price") instanceof Number n ? n.doubleValue() : 0.0;
+        b.setUnitPrice(docUnitPrice);
+        Integer pkgCount = doc.get("package_count") instanceof Number n ? n.intValue() : null;
+        Double wtPerPkg = doc.get("weight_per_package_kg") instanceof Number n ? n.doubleValue() : null;
+        Double totWt = doc.get("total_weight_kg") instanceof Number n ? n.doubleValue() : null;
+        b.setPackageCount(pkgCount != null ? pkgCount : 0);
+        b.setWeightPerPackageKg(wtPerPkg != null ? wtPerPkg : 0.0);
+        b.setPackageUnit(
+                doc.getString("package_unit") != null ? doc.getString("package_unit") : "Thùng carton tiêu chuẩn");
+        b.setUnitsPerPackage(doc.get("units_per_package") instanceof Number n ? n.intValue() : 0);
+        double resolvedTotalWeight = totWt != null ? totWt
+                : (pkgCount != null && wtPerPkg != null ? pkgCount * wtPerPkg : 0.0);
+        b.setTotalWeightKg(resolvedTotalWeight);
+        if ((b.getUnitCount() == null || b.getUnitCount() <= 0) && b.getPackageCount() > 0
+                && b.getUnitsPerPackage() > 0) {
+            b.setUnitCount(b.getPackageCount() * b.getUnitsPerPackage());
+        }
         if (doc.getString("harvest_date") != null) {
             try {
                 b.setHarvestDate(Instant.parse(doc.getString("harvest_date")));
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
         if (doc.get("certifications") instanceof List<?> certs) {
             b.setCertifications(new ArrayList<>((List<Map<String, Object>>) certs));
@@ -100,33 +122,55 @@ public class BlockchainLedgerService {
         if (doc.get("qc_inspection") instanceof Map<?, ?> qc) {
             b.setQcInspection(new HashMap<>((Map<String, Object>) qc));
         }
+        if (doc.get("shelf_allocation") instanceof Map<?, ?> shelfAlloc) {
+            b.setShelfAllocation(new HashMap<>((Map<String, Object>) shelfAlloc));
+        }
+        if (doc.getString("created_at") != null) {
+            try {
+                b.setCreatedAt(Instant.parse(doc.getString("created_at")));
+            } catch (Exception ignored) {
+            }
+        }
         if (doc.get("item_qr_serials") instanceof List<?> itemsList) {
             for (Object obj : itemsList) {
                 if (obj instanceof Document iDoc) {
+                    double itemWeight = iDoc.get("weight_kg") instanceof Number n ? n.doubleValue()
+                            : (b.getUnitWeightKg() != null ? b.getUnitWeightKg() : 0.5);
+                    double itemPrice = iDoc.get("price") instanceof Number n ? n.doubleValue() : 0.0;
+                    if (itemPrice <= 0 && b.getUnitPrice() != null && b.getUnitPrice() > 0) {
+                        itemPrice = b.getUnitPrice();
+                    }
                     FoodBatchDocument.ItemQrSerial s = new FoodBatchDocument.ItemQrSerial(
                             iDoc.getString("serial_code"),
                             iDoc.getString("batch_code"),
-                            iDoc.get("weight_kg") instanceof Number n ? n.doubleValue() : 0.5,
-                            iDoc.get("price") instanceof Number n ? n.doubleValue() : 0.0,
-                            iDoc.getString("status")
-                    );
+                            itemWeight,
+                            itemPrice,
+                            iDoc.getString("status"));
+                    if ((b.getUnitPrice() == null || b.getUnitPrice() <= 0) && itemPrice > 0) {
+                        b.setUnitPrice(itemPrice);
+                    }
                     if (iDoc.get("scan_count") instanceof Number sc) {
                         s.setScanCount(sc.intValue());
                     }
                     if (iDoc.getString("sold_at") != null) {
                         try {
                             s.setSoldAt(Instant.parse(iDoc.getString("sold_at")));
-                        } catch (Exception ignored) {}
+                        } catch (Exception ignored) {
+                        }
                     }
                     if (iDoc.getString("last_scanned_at") != null) {
                         try {
                             s.setLastScannedAt(Instant.parse(iDoc.getString("last_scanned_at")));
-                        } catch (Exception ignored) {}
+                        } catch (Exception ignored) {
+                        }
                     }
                     b.getItemQrSerials().add(s);
                     qrSerialIndex.put(s.getSerialCode(), s);
                 }
             }
+        }
+        if (b.getUnitPrice() == null || b.getUnitPrice() < 0) {
+            b.setUnitPrice(0.0);
         }
         if (doc.get("scan_history") instanceof List<?> sHist) {
             b.setScanHistory(new ArrayList<>((List<Map<String, Object>>) sHist));
@@ -154,7 +198,8 @@ public class BlockchainLedgerService {
 
     @SuppressWarnings("unchecked")
     public Map<String, Object> canonicalizePayload(Map<String, Object> payload) {
-        if (payload == null) return new LinkedHashMap<>();
+        if (payload == null)
+            return new LinkedHashMap<>();
         return (Map<String, Object>) canonicalizeObject(payload);
     }
 
@@ -163,7 +208,8 @@ public class BlockchainLedgerService {
         BlockchainBlock blk = new BlockchainBlock();
         blk.setId(bDoc.getString("_id"));
         Integer idx = bDoc.getInteger("index");
-        if (idx == null) idx = bDoc.getInteger("block_index", 0);
+        if (idx == null)
+            idx = bDoc.getInteger("block_index", 0);
         blk.setIndex(idx);
         blk.setBatchCode(bDoc.getString("batch_code"));
         blk.setEventType(bDoc.getString("event_type"));
@@ -191,7 +237,8 @@ public class BlockchainLedgerService {
     @PostConstruct
     @SuppressWarnings("unchecked")
     public void loadExistingFromMongo() {
-        if (mongoClient == null) return;
+        if (mongoClient == null)
+            return;
         try {
             MongoDatabase db = mongoClient.getDatabase(mongoDbName);
             // 1. Load food_batches
@@ -208,7 +255,8 @@ public class BlockchainLedgerService {
             MongoCollection<Document> ledgerCol = db.getCollection("blockchain_ledger");
             for (Document bDoc : ledgerCol.find().sort(Sorts.ascending("index"))) {
                 String currentHash = bDoc.getString("current_hash");
-                if (currentHash != null && ledgerCollection.stream().noneMatch(x -> currentHash.equals(x.getCurrentHash()))) {
+                if (currentHash != null
+                        && ledgerCollection.stream().noneMatch(x -> currentHash.equals(x.getCurrentHash()))) {
                     BlockchainBlock blk = mapDocToBlock(bDoc);
                     ledgerCollection.add(blk);
                 }
@@ -225,8 +273,10 @@ public class BlockchainLedgerService {
     }
 
     public synchronized void saveDriverTrip(Map<String, Object> tripRecord) {
-        if (tripRecord == null) return;
-        String tripId = String.valueOf(tripRecord.getOrDefault("tripId", "TRIP-VN-" + (System.currentTimeMillis() % 10000)));
+        if (tripRecord == null)
+            return;
+        String tripId = String
+                .valueOf(tripRecord.getOrDefault("tripId", "TRIP-VN-" + (System.currentTimeMillis() % 10000)));
         dynamicCompletedTrips.removeIf(t -> tripId.equals(t.get("tripId")));
         dynamicCompletedTrips.add(0, tripRecord);
 
@@ -264,14 +314,16 @@ public class BlockchainLedgerService {
     }
 
     public synchronized void removeDriverTripByBatchCode(String batchCode) {
-        if (batchCode == null) return;
+        if (batchCode == null)
+            return;
         dynamicCompletedTrips.removeIf(t -> batchCode.equalsIgnoreCase(String.valueOf(t.get("batchCode"))));
         if (mongoClient != null) {
             try {
                 MongoDatabase db = mongoClient.getDatabase(mongoDbName);
                 MongoCollection<Document> col = db.getCollection("driver_trips");
                 col.deleteMany(Filters.eq("batchCode", batchCode));
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -315,6 +367,7 @@ public class BlockchainLedgerService {
                         .append("category", batch.getCategory())
                         .append("status", batch.getStatus())
                         .append("farm_name", batch.getFarmName())
+                        .append("created_by", batch.getCreatedBy())
                         .append("unit_count", batch.getUnitCount())
                         .append("unit_weight_kg", batch.getUnitWeightKg())
                         .append("unit_price", batch.getUnitPrice())
@@ -323,16 +376,19 @@ public class BlockchainLedgerService {
                         .append("package_unit", batch.getPackageUnit())
                         .append("units_per_package", batch.getUnitsPerPackage())
                         .append("total_weight_kg", batch.getTotalWeightKg())
-                        .append("harvest_date", batch.getHarvestDate() != null ? batch.getHarvestDate().toString() : null)
+                        .append("harvest_date",
+                                batch.getHarvestDate() != null ? batch.getHarvestDate().toString() : null)
                         .append("certifications", batch.getCertifications())
                         .append("standards", batch.getStandards())
                         .append("cultivation_details", batch.getCultivationDetails())
                         .append("dynamic_attributes", batch.getDynamicAttributes())
                         .append("transport_journey", batch.getTransportJourney())
                         .append("qc_inspection", batch.getQcInspection())
+                        .append("shelf_allocation", batch.getShelfAllocation())
                         .append("scan_history", batch.getScanHistory())
                         .append("item_qr_serials", itemDocs)
-                        .append("created_at", batch.getCreatedAt() != null ? batch.getCreatedAt().toString() : Instant.now().toString());
+                        .append("created_at", batch.getCreatedAt() != null ? batch.getCreatedAt().toString()
+                                : Instant.now().toString());
                 col.replaceOne(Filters.eq("batch_code", batch.getBatchCode()), doc, new ReplaceOptions().upsert(true));
             } catch (Exception e) {
                 log.debug("[MONGODB-WRITE] Non-fatal error saving batch to Mongo: {}", e.getMessage());
@@ -381,13 +437,20 @@ public class BlockchainLedgerService {
     }
 
     /**
-     * Dọn dẹp các lô hàng test tự động sinh ra trùng lặp (LOT-WEB-*, LOT-MOB-*, LOT-E2E-*)
+     * Dọn dẹp các lô hàng test tự động sinh ra trùng lặp (LOT-WEB-*, LOT-MOB-*,
+     * LOT-E2E-*, LOT-TEST-*)
      * để đảm bảo cơ sở dữ liệu chỉ chứa các lô hàng thực tế đa dạng.
      */
     public void purgeTestBatches() {
-        batchCollection.keySet().removeIf(code ->
-                code != null && (code.startsWith("LOT-WEB-") || code.startsWith("LOT-MOB-") || code.startsWith("LOT-E2E-"))
-        );
+        batchCollection.keySet().removeIf(code -> code != null
+                && (code.startsWith("LOT-WEB-") || code.startsWith("LOT-MOB-")
+                        || code.startsWith("LOT-E2E-") || code.startsWith("LOT-TEST-")));
+        qrSerialIndex.entrySet().removeIf(e -> e.getValue() != null && e.getValue().getBatchCode() != null
+                && (e.getValue().getBatchCode().startsWith("LOT-WEB-") || e.getValue().getBatchCode().startsWith("LOT-MOB-")
+                        || e.getValue().getBatchCode().startsWith("LOT-E2E-") || e.getValue().getBatchCode().startsWith("LOT-TEST-")));
+        ledgerCollection.removeIf(b -> b.getBatchCode() != null
+                && (b.getBatchCode().startsWith("LOT-WEB-") || b.getBatchCode().startsWith("LOT-MOB-")
+                        || b.getBatchCode().startsWith("LOT-E2E-") || b.getBatchCode().startsWith("LOT-TEST-")));
         if (mongoClient != null) {
             try {
                 MongoDatabase db = mongoClient.getDatabase(mongoDbName);
@@ -395,8 +458,14 @@ public class BlockchainLedgerService {
                 col.deleteMany(Filters.or(
                         Filters.regex("batch_code", "^LOT-WEB-"),
                         Filters.regex("batch_code", "^LOT-MOB-"),
-                        Filters.regex("batch_code", "^LOT-E2E-")
-                ));
+                        Filters.regex("batch_code", "^LOT-E2E-"),
+                        Filters.regex("batch_code", "^LOT-TEST-")));
+                MongoCollection<Document> ledgerCol = db.getCollection("blockchain_ledger");
+                ledgerCol.deleteMany(Filters.or(
+                        Filters.regex("batch_code", "^LOT-WEB-"),
+                        Filters.regex("batch_code", "^LOT-MOB-"),
+                        Filters.regex("batch_code", "^LOT-E2E-"),
+                        Filters.regex("batch_code", "^LOT-TEST-")));
             } catch (Exception e) {
                 log.debug("[MONGODB-PURGE] Non-fatal error purging test batches: {}", e.getMessage());
             }
@@ -411,8 +480,7 @@ public class BlockchainLedgerService {
                 Document doc = col.find(Filters.or(
                         Filters.eq("batch_code", code),
                         Filters.eq("batch_qr_code", code),
-                        Filters.eq("item_qr_serials.serial_code", code)
-                )).first();
+                        Filters.eq("item_qr_serials.serial_code", code))).first();
                 if (doc != null) {
                     FoodBatchDocument b = mapDocToBatch(doc);
                     batchCollection.put(b.getBatchCode(), b);
@@ -438,23 +506,169 @@ public class BlockchainLedgerService {
     }
 
     public Optional<FoodBatchDocument.ItemQrSerial> findItemSerial(String serialCode) {
-        return Optional.ofNullable(qrSerialIndex.get(serialCode));
+        if (serialCode == null || serialCode.isBlank()) {
+            return Optional.empty();
+        }
+        FoodBatchDocument.ItemQrSerial cached = qrSerialIndex.get(serialCode);
+        if (cached != null) {
+            return Optional.of(cached);
+        }
+        if (mongoClient != null) {
+            try {
+                MongoDatabase db = mongoClient.getDatabase(mongoDbName);
+                MongoCollection<Document> col = db.getCollection("food_batches");
+                Document doc = col.find(Filters.eq("item_qr_serials.serial_code", serialCode)).first();
+                if (doc != null) {
+                    FoodBatchDocument b = mapDocToBatch(doc);
+                    batchCollection.put(b.getBatchCode(), b);
+                    return Optional.ofNullable(qrSerialIndex.get(serialCode));
+                }
+            } catch (Exception e) {
+                log.debug("[MONGODB-SERIAL] Error fetching item serial {}: {}", serialCode, e.getMessage());
+            }
+        }
+        return Optional.empty();
     }
 
-    public List<FoodBatchDocument.ItemQrSerial> generateItemQrSerials(String batchCode, int count, double weightKg, double price) {
+    @SuppressWarnings("unchecked")
+    public List<Map<String, Object>> getConsumerHistory(String username) {
+        if (username == null || username.isBlank()) {
+            return Collections.emptyList();
+        }
+        String key = username.trim().toLowerCase();
+        if (mongoClient != null) {
+            try {
+                MongoDatabase db = mongoClient.getDatabase(mongoDbName);
+                MongoCollection<Document> col = db.getCollection("consumer_bookmarks");
+                Document doc = col.find(Filters.eq("username", key)).first();
+                if (doc != null && doc.get("items") instanceof List<?> rawList) {
+                    List<Map<String, Object>> items = new ArrayList<>();
+                    for (Object o : rawList) {
+                        if (o instanceof Map<?, ?> m) {
+                            items.add(new LinkedHashMap<>((Map<String, Object>) m));
+                        }
+                    }
+                    consumerHistoryStore.put(key, new CopyOnWriteArrayList<>(items));
+                    return items;
+                }
+                return new ArrayList<>();
+            } catch (Exception e) {
+                log.debug("[MONGODB-CONSUMER] Error loading history for {}: {}", key, e.getMessage());
+            }
+        }
+        return new ArrayList<>(consumerHistoryStore.getOrDefault(key, Collections.emptyList()));
+    }
+
+    public synchronized Map<String, Object> saveConsumerHistoryItem(String username, Map<String, Object> record) {
+        String key = username.trim().toLowerCase();
+        List<Map<String, Object>> items = new ArrayList<>(getConsumerHistory(key));
+        String batchCode = String.valueOf(record.getOrDefault("batchCode", "")).trim();
+        boolean existed = false;
+        for (int i = 0; i < items.size(); i++) {
+            if (batchCode.equalsIgnoreCase(String.valueOf(items.get(i).get("batchCode")))) {
+                items.set(i, new LinkedHashMap<>(record));
+                existed = true;
+                break;
+            }
+        }
+        if (!existed) {
+            items.add(0, new LinkedHashMap<>(record));
+        }
+        consumerHistoryStore.put(key, new CopyOnWriteArrayList<>(items));
+        int points = items.size() * 10;
+
+        if (mongoClient != null) {
+            try {
+                MongoDatabase db = mongoClient.getDatabase(mongoDbName);
+                MongoCollection<Document> col = db.getCollection("consumer_bookmarks");
+                Document doc = new Document("username", key)
+                        .append("points", points)
+                        .append("items", items)
+                        .append("updatedAt", Instant.now().toString());
+                col.replaceOne(Filters.eq("username", key), doc, new ReplaceOptions().upsert(true));
+            } catch (Exception e) {
+                log.debug("[MONGODB-CONSUMER] Error saving history for {}: {}", key, e.getMessage());
+            }
+        }
+        return Map.of(
+                "username", key,
+                "existed", existed,
+                "points", points,
+                "items", items,
+                "history", items);
+    }
+
+    public synchronized Map<String, Object> removeConsumerHistoryItem(String username, String batchCode) {
+        String key = username.trim().toLowerCase();
+        List<Map<String, Object>> items = new ArrayList<>(getConsumerHistory(key));
+        items.removeIf(it -> batchCode.equalsIgnoreCase(String.valueOf(it.get("batchCode"))));
+        consumerHistoryStore.put(key, new CopyOnWriteArrayList<>(items));
+        int points = items.size() * 10;
+
+        if (mongoClient != null) {
+            try {
+                MongoDatabase db = mongoClient.getDatabase(mongoDbName);
+                MongoCollection<Document> col = db.getCollection("consumer_bookmarks");
+                Document doc = new Document("username", key)
+                        .append("points", points)
+                        .append("items", items)
+                        .append("updatedAt", Instant.now().toString());
+                col.replaceOne(Filters.eq("username", key), doc, new ReplaceOptions().upsert(true));
+            } catch (Exception e) {
+                log.debug("[MONGODB-CONSUMER] Error removing item {} for {}: {}", batchCode, key, e.getMessage());
+            }
+        }
+        return Map.of("username", key, "points", points, "items", items, "history", items);
+    }
+
+    public synchronized Map<String, Object> clearConsumerHistory(String username) {
+        String key = username.trim().toLowerCase();
+        consumerHistoryStore.put(key, new CopyOnWriteArrayList<>());
+        if (mongoClient != null) {
+            try {
+                MongoDatabase db = mongoClient.getDatabase(mongoDbName);
+                db.getCollection("consumer_bookmarks").deleteOne(Filters.eq("username", key));
+            } catch (Exception e) {
+                log.debug("[MONGODB-CONSUMER] Error clearing history for {}: {}", key, e.getMessage());
+            }
+        }
+        return Map.of("username", key, "points", 0, "items", Collections.emptyList(), "history",
+                Collections.emptyList());
+    }
+
+    public List<FoodBatchDocument.ItemQrSerial> generateItemQrSerials(String batchCode, int count, double weightKg,
+            double price) {
         FoodBatchDocument batch = batchCollection.get(batchCode);
         if (batch == null) {
             throw new IllegalArgumentException("Batch not found: " + batchCode);
         }
         List<FoodBatchDocument.ItemQrSerial> generated = new ArrayList<>();
         String shortPrefix = batchCode.replace("LOT-", "");
-        int startIdx = batch.getItemQrSerials().size() + 1;
+        int maxSuffix = 0;
+        for (FoodBatchDocument.ItemQrSerial existingItem : batch.getItemQrSerials()) {
+            String sc = existingItem.getSerialCode();
+            if (sc != null) {
+                int dashIdx = sc.lastIndexOf('-');
+                if (dashIdx >= 0 && dashIdx + 1 < sc.length()) {
+                    try {
+                        int n = Integer.parseInt(sc.substring(dashIdx + 1));
+                        if (n > maxSuffix)
+                            maxSuffix = n;
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+        }
+        int startIdx = Math.max(batch.getItemQrSerials().size(), maxSuffix) + 1;
+        String initialItemStatus = ("ON_SHELF".equalsIgnoreCase(batch.getStatus())
+                || "SOLD".equalsIgnoreCase(batch.getStatus()))
+                        ? "ON_SHELF"
+                        : "GENERATED";
 
         for (int i = 0; i < count; i++) {
             String serialCode = String.format("QR-ITEM-%s-%03d", shortPrefix, startIdx + i);
             FoodBatchDocument.ItemQrSerial item = new FoodBatchDocument.ItemQrSerial(
-                    serialCode, batchCode, weightKg, price, "GENERATED"
-            );
+                    serialCode, batchCode, weightKg, price, initialItemStatus);
             batch.getItemQrSerials().add(item);
             qrSerialIndex.put(serialCode, item);
             generated.add(item);
@@ -465,11 +679,11 @@ public class BlockchainLedgerService {
 
     // 2. Blockchain Ledger Operations
     public synchronized BlockchainBlock mintBlock(String batchCode,
-                                                  String eventType,
-                                                  String actor,
-                                                  String actorRole,
-                                                  Map<String, Object> payload,
-                                                  List<String> telemetryLeavesForMerkle) {
+            String eventType,
+            String actor,
+            String actorRole,
+            Map<String, Object> payload,
+            List<String> telemetryLeavesForMerkle) {
         List<BlockchainBlock> batchChain = getChainByBatch(batchCode);
         int nextIndex = batchChain.size();
         String prevHash = batchChain.isEmpty()
@@ -480,12 +694,12 @@ public class BlockchainLedgerService {
         Instant now = Instant.now();
         long nonce = 1024L + (nextIndex * 317L);
 
-        // Chuẩn hóa payload sang LinkedHashMap có thứ tự ổn định để kiểm chứng lại Hash bất kỳ lúc nào
+        // Chuẩn hóa payload sang LinkedHashMap có thứ tự ổn định để kiểm chứng lại Hash
+        // bất kỳ lúc nào
         Map<String, Object> canonicalPayload = canonicalizePayload(payload);
 
         String rawBlockData = buildCanonicalBlockString(
-                nextIndex, batchCode, eventType, actor, merkleRoot, prevHash, canonicalPayload, nonce, now
-        );
+                nextIndex, batchCode, eventType, actor, merkleRoot, prevHash, canonicalPayload, nonce, now);
         String currentHash = sha256Hex(rawBlockData);
 
         // Ký số bất đối xứng bằng thuật toán ECDSA (SHA256withECDSA)
@@ -512,7 +726,8 @@ public class BlockchainLedgerService {
             try {
                 MongoDatabase db = mongoClient.getDatabase(mongoDbName);
                 MongoCollection<Document> col = db.getCollection("blockchain_ledger");
-                // Tuyệt đối KHÔNG gọi col.deleteOne(...) để bảo toàn tính bất biến (Immutability) của Sổ cái
+                // Tuyệt đối KHÔNG gọi col.deleteOne(...) để bảo toàn tính bất biến
+                // (Immutability) của Sổ cái
                 Document bDoc = new Document("_id", block.getId())
                         .append("index", block.getIndex())
                         .append("block_index", block.getIndex())
@@ -527,7 +742,8 @@ public class BlockchainLedgerService {
                         .append("digital_signature", block.getDigitalSignature())
                         .append("nonce", block.getNonce())
                         .append("timestamp", block.getTimestamp().toString());
-                col.replaceOne(Filters.eq("current_hash", block.getCurrentHash()), bDoc, new ReplaceOptions().upsert(true));
+                col.replaceOne(Filters.eq("current_hash", block.getCurrentHash()), bDoc,
+                        new ReplaceOptions().upsert(true));
             } catch (Exception e) {
                 log.debug("[MONGODB-LEDGER] Non-fatal error saving block: {}", e.getMessage());
             }
@@ -536,20 +752,21 @@ public class BlockchainLedgerService {
     }
 
     private String buildCanonicalBlockString(int index,
-                                             String batchCode,
-                                             String eventType,
-                                             String actor,
-                                             String merkleRoot,
-                                             String prevHash,
-                                             Map<String, Object> payload,
-                                             long nonce,
-                                             Instant timestamp) {
+            String batchCode,
+            String eventType,
+            String actor,
+            String merkleRoot,
+            String prevHash,
+            Map<String, Object> payload,
+            long nonce,
+            Instant timestamp) {
         return index + "|" + batchCode + "|" + eventType + "|" + actor + "|"
                 + merkleRoot + "|" + prevHash + "|" + payload.toString() + "|" + nonce + "|" + timestamp.toString();
     }
 
     public synchronized void clearChainForBatch(String batchCode) {
-        if (batchCode == null) return;
+        if (batchCode == null)
+            return;
         ledgerCollection.removeIf(b -> batchCode.equalsIgnoreCase(b.getBatchCode()));
         if (mongoClient != null) {
             try {
@@ -566,9 +783,11 @@ public class BlockchainLedgerService {
             try {
                 MongoDatabase db = mongoClient.getDatabase(mongoDbName);
                 MongoCollection<Document> ledgerCol = db.getCollection("blockchain_ledger");
-                for (Document bDoc : ledgerCol.find(Filters.eq("batch_code", batchCode)).sort(Sorts.ascending("index"))) {
+                for (Document bDoc : ledgerCol.find(Filters.eq("batch_code", batchCode))
+                        .sort(Sorts.ascending("index"))) {
                     String currentHash = bDoc.getString("current_hash");
-                    if (currentHash != null && ledgerCollection.stream().noneMatch(x -> currentHash.equals(x.getCurrentHash()))) {
+                    if (currentHash != null
+                            && ledgerCollection.stream().noneMatch(x -> currentHash.equals(x.getCurrentHash()))) {
                         ledgerCollection.add(mapDocToBlock(bDoc));
                     }
                 }
@@ -589,7 +808,8 @@ public class BlockchainLedgerService {
                 MongoCollection<Document> ledgerCol = db.getCollection("blockchain_ledger");
                 for (Document bDoc : ledgerCol.find().sort(Sorts.ascending("index"))) {
                     String currentHash = bDoc.getString("current_hash");
-                    if (currentHash != null && ledgerCollection.stream().noneMatch(x -> currentHash.equals(x.getCurrentHash()))) {
+                    if (currentHash != null
+                            && ledgerCollection.stream().noneMatch(x -> currentHash.equals(x.getCurrentHash()))) {
                         ledgerCollection.add(mapDocToBlock(bDoc));
                     }
                 }
@@ -629,8 +849,7 @@ public class BlockchainLedgerService {
                     current.getPreviousHash(),
                     canonicalPayload,
                     current.getNonce() != null ? current.getNonce() : 1024L,
-                    current.getTimestamp()
-            );
+                    current.getTimestamp());
             String recomputedHash = sha256Hex(recomputedRaw);
             boolean hashMatches = recomputedHash.equals(current.getCurrentHash());
 
@@ -641,20 +860,22 @@ public class BlockchainLedgerService {
                 isValid = false;
                 verificationSteps.add(String.format(
                         "Block #%d [%s]: TAMPERED! (prevLink=%s, hashMatch=%s, ecdsaSig=%s)",
-                        current.getIndex(), current.getEventType(), prevLinkOk, hashMatches, signatureValid
-                ));
+                        current.getIndex(), current.getEventType(), prevLinkOk, hashMatches, signatureValid));
             } else {
                 verificationSteps.add(String.format(
                         "Block #%d [%s]: VALID (Hash=%s..., ECDSA=VERIFIED)",
-                        current.getIndex(), current.getEventType(), current.getCurrentHash().substring(0, 12)
-                ));
+                        current.getIndex(), current.getEventType(), current.getCurrentHash().substring(0, 12)));
             }
         }
 
+        String latestHash = chain.isEmpty() ? "" : chain.get(chain.size() - 1).getCurrentHash();
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("batchCode", batchCode);
         result.put("totalBlocks", chain.size());
         result.put("chainValid", isValid);
+        result.put("valid", isValid);
+        result.put("latestHash", latestHash);
+        result.put("blocks", chain);
         result.put("hashAlgorithm", "SHA-256 + Merkle Tree + ECDSA (secp256r1)");
         result.put("verificationSteps", verificationSteps);
         result.put("verifiedAt", Instant.now().toString());
@@ -691,7 +912,8 @@ public class BlockchainLedgerService {
             StringBuilder hexString = new StringBuilder(2 * encoded.length);
             for (byte b : encoded) {
                 String hex = Integer.toHexString(0xff & b);
-                if (hex.length() == 1) hexString.append('0');
+                if (hex.length() == 1)
+                    hexString.append('0');
                 hexString.append(hex);
             }
             return hexString.toString();
@@ -702,10 +924,45 @@ public class BlockchainLedgerService {
 
     private KeyPair getOrCreateActorKeyPair(String actorKey) {
         return actorKeyPairs.computeIfAbsent(actorKey, k -> {
+            if (mongoClient != null) {
+                try {
+                    MongoDatabase db = mongoClient.getDatabase(mongoDbName);
+                    MongoCollection<Document> keyCol = db.getCollection("pki_actor_keys");
+                    Document doc = keyCol.find(Filters.eq("actor_key", k)).first();
+                    if (doc != null && doc.getString("private_key_b64") != null
+                            && doc.getString("public_key_b64") != null) {
+                        byte[] privBytes = Base64.getDecoder().decode(doc.getString("private_key_b64"));
+                        byte[] pubBytes = Base64.getDecoder().decode(doc.getString("public_key_b64"));
+                        KeyFactory kf = KeyFactory.getInstance("EC");
+                        PrivateKey privKey = kf.generatePrivate(new PKCS8EncodedKeySpec(privBytes));
+                        PublicKey pubKey = kf.generatePublic(new X509EncodedKeySpec(pubBytes));
+                        return new KeyPair(pubKey, privKey);
+                    }
+                } catch (Exception e) {
+                    log.debug("[MONGODB-PKI] Error loading ECDSA keypair for {}: {}", k, e.getMessage());
+                }
+            }
             try {
                 KeyPairGenerator keyGen = KeyPairGenerator.getInstance("EC");
                 keyGen.initialize(new ECGenParameterSpec("secp256r1"), new SecureRandom());
-                return keyGen.generateKeyPair();
+                KeyPair generated = keyGen.generateKeyPair();
+                if (mongoClient != null) {
+                    try {
+                        MongoDatabase db = mongoClient.getDatabase(mongoDbName);
+                        MongoCollection<Document> keyCol = db.getCollection("pki_actor_keys");
+                        Document doc = new Document("actor_key", k)
+                                .append("algorithm", "ECDSA-secp256r1")
+                                .append("public_key_b64",
+                                        Base64.getEncoder().encodeToString(generated.getPublic().getEncoded()))
+                                .append("private_key_b64",
+                                        Base64.getEncoder().encodeToString(generated.getPrivate().getEncoded()))
+                                .append("created_at", Instant.now().toString());
+                        keyCol.replaceOne(Filters.eq("actor_key", k), doc, new ReplaceOptions().upsert(true));
+                    } catch (Exception e) {
+                        log.debug("[MONGODB-PKI] Error saving ECDSA keypair for {}: {}", k, e.getMessage());
+                    }
+                }
+                return generated;
             } catch (Exception e) {
                 throw new RuntimeException("ECDSA KeyPair generation failed", e);
             }
@@ -713,7 +970,8 @@ public class BlockchainLedgerService {
     }
 
     /**
-     * Ký số Bất đối xứng ECDSA (SHA256withECDSA) và nhúng kèm PublicKey X.509 Base64
+     * Ký số Bất đối xứng ECDSA (SHA256withECDSA) và nhúng kèm PublicKey X.509
+     * Base64
      * theo định dạng: "ECDSA-SHA256:<sigBase64>:<pubKeyBase64>"
      */
     private String signWithEcdsaPki(String actorKey, String hashData) {
