@@ -23,7 +23,8 @@ import java.util.stream.Collectors;
 /**
  * Cassandra Wide-Column Time-Series Service:
  * Mô phỏng & đồng bộ trực tiếp bảng `smartchain_iot.sensor_telemetry`
- * với Partition Key `(batch_code, year_month)` và Clustering Key `recorded_at DESC`.
+ * với Partition Key `(batch_code, year_month)` và Clustering Key `recorded_at
+ * DESC`.
  * Tính năng:
  * - Bổ sung cột `latitude` và `longitude`
  * - Tự động tính `year_month` động theo `YearMonth.now(ZoneOffset.UTC)`
@@ -34,7 +35,8 @@ public class CassandraTelemetryService {
 
     private static final Logger log = LoggerFactory.getLogger(CassandraTelemetryService.class);
 
-    // Partition Key: batchCode -> List of Time-Series Rows (sorted by timestamp DESC)
+    // Partition Key: batchCode -> List of Time-Series Rows (sorted by timestamp
+    // DESC)
     private final Map<String, List<SensorTelemetryDto>> wideColumnPartitions = new ConcurrentHashMap<>();
     private final List<String> recentCqlQueries = new CopyOnWriteArrayList<>();
 
@@ -49,33 +51,33 @@ public class CassandraTelemetryService {
 
     @PostConstruct
     public void initCassandraSchema() {
-        if (cqlSession == null) return;
+        if (cqlSession == null)
+            return;
         try {
             cqlSession.execute(String.format(
                     "CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
-                    keyspace
-            ));
+                    keyspace));
             cqlSession.execute(String.format(
                     "CREATE TABLE IF NOT EXISTS %s.sensor_telemetry (" +
-                    "batch_code text, year_month text, recorded_at timestamp, device_id text, vehicle_id text, " +
-                    "category text, temperature double, humidity double, gas_value double, gas_type text, " +
-                    "weight_kg double, door_open boolean, is_breached boolean, relay_cooling boolean, " +
-                    "alert_triggered text, latitude double, longitude double, " +
-                    "PRIMARY KEY ((batch_code, year_month), recorded_at)) WITH CLUSTERING ORDER BY (recorded_at DESC)",
-                    keyspace
-            ));
+                            "batch_code text, year_month text, recorded_at timestamp, device_id text, vehicle_id text, "
+                            +
+                            "category text, temperature double, humidity double, gas_value double, gas_type text, " +
+                            "weight_kg double, door_open boolean, is_breached boolean, relay_cooling boolean, " +
+                            "alert_triggered text, latitude double, longitude double, " +
+                            "PRIMARY KEY ((batch_code, year_month), recorded_at)) WITH CLUSTERING ORDER BY (recorded_at DESC)",
+                    keyspace));
             insertPrepared = cqlSession.prepare(String.format(
                     "INSERT INTO %s.sensor_telemetry (batch_code, year_month, recorded_at, device_id, vehicle_id, " +
-                    "category, temperature, humidity, gas_value, gas_type, weight_kg, door_open, is_breached, relay_cooling, alert_triggered, latitude, longitude) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    keyspace
-            ));
+                            "category, temperature, humidity, gas_value, gas_type, weight_kg, door_open, is_breached, relay_cooling, alert_triggered, latitude, longitude) "
+                            +
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    keyspace));
             selectByBatchPrepared = cqlSession.prepare(String.format(
                     "SELECT batch_code, year_month, recorded_at, device_id, vehicle_id, category, " +
-                    "temperature, humidity, gas_value, gas_type, weight_kg, door_open, is_breached, relay_cooling, alert_triggered, latitude, longitude " +
-                    "FROM %s.sensor_telemetry WHERE batch_code = ? AND year_month = ? LIMIT 200",
-                    keyspace
-            ));
+                            "temperature, humidity, gas_value, gas_type, weight_kg, door_open, is_breached, relay_cooling, alert_triggered, latitude, longitude "
+                            +
+                            "FROM %s.sensor_telemetry WHERE batch_code = ? AND year_month = ? LIMIT 200",
+                    keyspace));
             log.info("[CASSANDRA-INIT] Keyspace '{}' and table 'sensor_telemetry' ready.", keyspace);
         } catch (Exception e) {
             log.debug("[CASSANDRA-INIT] Non-fatal error preparing schema: {}", e.getMessage());
@@ -91,8 +93,7 @@ public class CassandraTelemetryService {
         }
 
         List<SensorTelemetryDto> partition = wideColumnPartitions.computeIfAbsent(
-                dto.getBatchCode(), k -> new CopyOnWriteArrayList<>()
-        );
+                dto.getBatchCode(), k -> new CopyOnWriteArrayList<>());
         partition.add(0, dto);
         while (partition.size() > 200) {
             partition.remove(partition.size() - 1);
@@ -101,8 +102,9 @@ public class CassandraTelemetryService {
         String yearMonth = YearMonth.from(dto.getTimestamp().atZone(ZoneOffset.UTC)).toString();
 
         String cql = String.format(Locale.US,
-                "INSERT INTO %s.sensor_telemetry (batch_code, year_month, recorded_at, device_id, category, temperature, humidity, gas_value, gas_type, weight_kg, door_open, is_breached, latitude, longitude) " +
-                "VALUES ('%s', '%s', '%s', '%s', '%s', %.2f, %.2f, %.2f, '%s', %.1f, %s, %s, %.5f, %.5f);",
+                "INSERT INTO %s.sensor_telemetry (batch_code, year_month, recorded_at, device_id, category, temperature, humidity, gas_value, gas_type, weight_kg, door_open, is_breached, latitude, longitude) "
+                        +
+                        "VALUES ('%s', '%s', '%s', '%s', '%s', %.2f, %.2f, %.2f, '%s', %.1f, %s, %s, %.5f, %.5f);",
                 keyspace,
                 dto.getBatchCode(), yearMonth, dto.getTimestamp().toString(),
                 dto.getDeviceId(), dto.getCategoryCode(),
@@ -112,8 +114,7 @@ public class CassandraTelemetryService {
                 dto.getGasType() != null ? dto.getGasType() : "NONE",
                 dto.getWeightKg() != null ? dto.getWeightKg() : 150.0,
                 dto.getDoorOpen(), dto.getIsBreached(),
-                dto.getLatitude(), dto.getLongitude()
-        );
+                dto.getLatitude(), dto.getLongitude());
         recentCqlQueries.add(0, cql);
         while (recentCqlQueries.size() > 25) {
             recentCqlQueries.remove(recentCqlQueries.size() - 1);
@@ -138,8 +139,7 @@ public class CassandraTelemetryService {
                         Boolean.TRUE.equals(dto.getRelayCooling()),
                         dto.getAlertTriggered() != null ? dto.getAlertTriggered() : "NORMAL",
                         dto.getLatitude(),
-                        dto.getLongitude()
-                ));
+                        dto.getLongitude()));
             } catch (Exception e) {
                 log.debug("[CASSANDRA-WRITE] Non-fatal error writing row: {}", e.getMessage());
             }
@@ -147,13 +147,16 @@ public class CassandraTelemetryService {
     }
 
     public void clearTelemetryForBatch(String batchCode) {
-        if (batchCode == null) return;
+        if (batchCode == null)
+            return;
         wideColumnPartitions.remove(batchCode);
         if (cqlSession != null) {
             try {
                 String currentYm = YearMonth.now(ZoneOffset.UTC).toString();
-                cqlSession.execute(String.format("DELETE FROM %s.sensor_telemetry WHERE batch_code = '%s' AND year_month = '%s'", keyspace, batchCode, currentYm));
-            } catch (Exception e) {
+                cqlSession.execute(
+                        String.format("DELETE FROM %s.sensor_telemetry WHERE batch_code = '%s' AND year_month = '%s'",
+                                keyspace, batchCode, currentYm));
+            } catch (Exception e) { 
                 log.debug("[CASSANDRA-CLEAR] Non-fatal error clearing telemetry for {}: {}", batchCode, e.getMessage());
             }
         }
@@ -187,8 +190,10 @@ public class CassandraTelemetryService {
             try {
                 ResultSet rs = cqlSession.execute(String.format(
                         "SELECT batch_code, year_month, recorded_at, device_id, vehicle_id, category, " +
-                        "temperature, humidity, gas_value, gas_type, weight_kg, door_open, is_breached, relay_cooling, alert_triggered, latitude, longitude " +
-                        "FROM %s.sensor_telemetry LIMIT %d", keyspace, Math.max(1, limit)));
+                                "temperature, humidity, gas_value, gas_type, weight_kg, door_open, is_breached, relay_cooling, alert_triggered, latitude, longitude "
+                                +
+                                "FROM %s.sensor_telemetry LIMIT %d",
+                        keyspace, Math.max(1, limit)));
                 List<SensorTelemetryDto> dbRows = new ArrayList<>();
                 for (Row row : rs) {
                     dbRows.add(mapRowToDto(row));
