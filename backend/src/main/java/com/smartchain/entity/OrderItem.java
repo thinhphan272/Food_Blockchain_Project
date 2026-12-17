@@ -32,7 +32,7 @@ public class OrderItem {
     @Column(name = "status", length = 30)
     private String status = "PACKED";
 
-    @Column(name = "cashier_id", length = 36)
+    @Column(name = "cashier_id", length = 100)
     private String cashierId;
 
     @Column(name = "sold_at")
@@ -155,4 +155,3 @@ public class OrderItem {
         this.remainingShelfLifeHours = remainingShelfLifeHours;
     }
 }
-
