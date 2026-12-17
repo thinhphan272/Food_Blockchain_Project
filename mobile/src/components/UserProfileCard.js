@@ -33,26 +33,21 @@ export default function UserProfileCard({ currentUser, onLogout, theme }) {
         <View style={styles.infoItem}>
           <Text style={[styles.infoLabel, { color: theme.sub }]}>SỐ ĐIỆN THOẠI</Text>
           <Text style={[styles.infoVal, { color: theme.text }]}>
-            {currentUser.phone || '0988-123-456'}
+            {currentUser.phone || 'Chưa cập nhật'}
           </Text>
         </View>
 
         <View style={styles.infoItem}>
           <Text style={[styles.infoLabel, { color: theme.sub }]}>ĐƠN VỊ / PHÒNG BAN</Text>
           <Text style={[styles.infoVal, { color: theme.text }]}>
-            {currentUser.department || 'Vận Hành'}
+            {currentUser.department || 'Chưa cập nhật'}
           </Text>
         </View>
 
         <View style={styles.infoItem}>
           <Text style={[styles.infoLabel, { color: theme.sub }]}>ĐỊNH DANH PHÂN BỔ</Text>
           <Text style={[styles.infoVal, { color: theme.text }]}>
-            {currentUser.assignedEntity ||
-              (currentUser.role === 'LOGISTICS_DRIVER'
-                ? 'Xe Lạnh 49C-567.89'
-                : currentUser.role === 'CONSUMER'
-                ? 'Thành Viên Kim Cương'
-                : 'Trạm Vận Hành Tân Phú')}
+            {currentUser.assignedEntity || 'Chưa phân bổ'}
           </Text>
         </View>
       </View>

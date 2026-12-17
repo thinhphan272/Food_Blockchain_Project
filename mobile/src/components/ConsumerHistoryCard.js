@@ -1,73 +1,151 @@
-import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import React, { useState, useEffect } from 'react';
+import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
+import {
+  DEFAULT_API_BASE,
+  fetchConsumerHistoryMobile,
+  deleteConsumerHistoryMobile,
+} from '../services/api';
 
-const PURCHASES = [
-  {
-    id: 'ORD-9812',
-    name: 'Xà Lách Thủy Canh Mỡ Đà Lạt (500g)',
-    batch: 'LOT-VEG-2026-001',
-    date: '14/11/2026 - 16:30',
-    price: '38.000 đ',
-    tti: '100% Tươi',
-    store: 'Co.opmart Tân Phú',
-  },
-  {
-    id: 'ORD-9541',
-    name: 'Cá Hồi Na Uy Phi Lê Sashimi (300g)',
-    batch: 'LOT-FISH-2026-001',
-    date: '12/11/2026 - 10:15',
-    price: '185.000 đ',
-    tti: '98% Tươi',
-    store: 'Co.opmart Quận 1',
-  },
-  {
-    id: 'ORD-9204',
-    name: 'Sữa Tươi Thanh Trùng Đà Lạt Milk (950ml)',
-    batch: 'LOT-DAIRY-2026-005',
-    date: '10/11/2026 - 19:40',
-    price: '46.000 đ',
-    tti: '100% Chuẩn Lạnh',
-    store: 'Co.opmart Quận 7',
-  },
-];
+export default function ConsumerHistoryCard({
+  currentUser,
+  apiBaseUrl = DEFAULT_API_BASE,
+  jwtToken = '',
+  onSelectBatch,
+  theme,
+}) {
+  const [items, setItems] = useState([]);
+  const [points, setPoints] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [deletingBatch, setDeletingBatch] = useState(null);
 
-export default function ConsumerHistoryCard({ onSelectBatch, theme }) {
+  const userKey = currentUser?.username || currentUser?.email || 'guest_consumer';
+
+  const loadHistory = () => {
+    setLoading(true);
+    fetchConsumerHistoryMobile(apiBaseUrl, userKey, jwtToken)
+      .then((histVal) => {
+        setPoints(Number(histVal?.points || 0));
+        const list = [];
+        const histItems = histVal?.items ?? histVal?.history;
+        if (Array.isArray(histItems)) {
+          histItems.forEach((h, idx) => {
+            const parsedDate = h.verifiedAt ? new Date(h.verifiedAt) : null;
+            list.push({
+              id: `HIST-${h.batchCode || idx}`,
+              name: h.productName || h.batchCode,
+              batch: h.batchCode,
+              date:
+                parsedDate && !Number.isNaN(parsedDate.getTime())
+                  ? parsedDate.toLocaleString('vi-VN')
+                  : '',
+              price: h.unitPrice && Number(h.unitPrice) > 0
+                ? `${Number(h.unitPrice).toLocaleString('vi-VN')} đ`
+                : (h.tempRange || ''),
+              status: h.emergencyRecalled ? 'RECALLED' : (h.status || 'ĐÃ LƯU SỔ TAY'),
+              store: h.farmName || 'Sổ tay tra cứu cá nhân',
+            });
+          });
+        }
+        setItems(list);
+      })
+      .catch(() => setItems([]))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    loadHistory();
+  }, [apiBaseUrl, userKey]);
+
+  const handleRemove = async (batchCode) => {
+    if (deletingBatch === batchCode) return;
+    setDeletingBatch(batchCode);
+    try {
+      await deleteConsumerHistoryMobile(apiBaseUrl, userKey, batchCode, jwtToken);
+      loadHistory();
+    } catch (e) {} finally {
+      setDeletingBatch(null);
+    }
+  };
+
+  const tierLabel =
+    points >= 1000 ? 'VIP Kim Cương' : points >= 500 ? 'Thành viên Vàng' : points >= 100 ? 'Thành viên Bạc' : 'Thành viên Mới';
+
   return (
     <View style={styles.container}>
+      <View style={[styles.itemCard, { backgroundColor: theme.accentLight, borderColor: theme.border, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }]}>
+        <View>
+          <Text style={[styles.sectionTitle, { color: theme.accent, marginBottom: 2 }]}>{tierLabel}</Text>
+          <Text style={[styles.storeText, { color: theme.sub }]}>Điểm tích lũy truy xuất minh bạch</Text>
+        </View>
+        <Text style={{ fontSize: 18, fontWeight: '900', color: theme.accent }}>{points} PTS</Text>
+      </View>
+
       <Text style={[styles.sectionTitle, { color: theme.text }]}>
-        LỊCH SỬ NÔNG SẢN ĐÃ MUA ({PURCHASES.length})
+        LỊCH SỬ TRA CỨU &amp; GIAO DỊCH ({items.length})
       </Text>
 
-      {PURCHASES.map((item) => (
-        <View
-          key={item.id}
-          style={[styles.itemCard, { backgroundColor: theme.card, borderColor: theme.border }]}
-        >
-          <View style={styles.topRow}>
-            <Text style={[styles.itemId, { color: theme.sub }]}>{item.id}</Text>
-            <View style={styles.badge}>
-              <Text style={styles.badgeText}>{item.tti}</Text>
+      {loading ? (
+        <View style={[styles.itemCard, { backgroundColor: theme.card, borderColor: theme.border, alignItems: 'center' }]}>
+          <ActivityIndicator color={theme.accent} />
+          <Text style={[styles.storeText, { color: theme.sub }]}>Đang tải lịch sử từ cơ sở dữ liệu...</Text>
+        </View>
+      ) : items.length === 0 ? (
+        <View style={[styles.itemCard, { backgroundColor: theme.card, borderColor: theme.border, alignItems: 'center' }]}>
+          <Text style={[styles.itemName, { color: theme.text }]}>Chưa có dữ liệu lịch sử</Text>
+          <Text style={[styles.storeText, { color: theme.sub, textAlign: 'center' }]}>
+            Hãy quét mã QR sản phẩm hoặc thanh toán tại quầy POS để đồng bộ lịch sử từ CSDL.
+          </Text>
+        </View>
+      ) : (
+        items.map((item) => {
+          const stUpper = String(item.status || '').toUpperCase();
+          const isRecalledItem = stUpper.includes('RECALL') || stUpper === 'QC_REJECTED';
+          return (
+          <View
+            key={item.id}
+            style={[styles.itemCard, { backgroundColor: theme.card, borderColor: isRecalledItem ? '#EF4444' : theme.border }]}
+          >
+            <View style={styles.topRow}>
+              <Text style={[styles.itemId, { color: theme.sub }]}>{item.id}</Text>
+              <View style={[styles.badge, isRecalledItem && { backgroundColor: 'rgba(239, 68, 68, 0.16)' }]}>
+                <Text style={[styles.badgeText, isRecalledItem && { color: '#EF4444' }]}>{item.status}</Text>
+              </View>
+            </View>
+
+            <Text style={[styles.itemName, { color: theme.text }]}>{item.name}</Text>
+
+            <View style={styles.infoRow}>
+              <Text style={[styles.storeText, { color: theme.sub }]}>📍 {item.store}</Text>
+              {item.price !== '' && (
+                <Text style={[styles.priceText, { color: theme.accent }]}>{item.price}</Text>
+              )}
+            </View>
+
+            {item.date !== '' && (
+              <Text style={[styles.storeText, { color: theme.sub }]}>🕒 {item.date}</Text>
+            )}
+
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+              <TouchableOpacity
+                onPress={() => onSelectBatch && onSelectBatch(item.batch)}
+                style={[styles.traceBtn, { backgroundColor: theme.accentLight, flex: 1, marginTop: 0 }]}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.traceBtnText, { color: theme.accent }]}>
+                  Tra Cứu Lô: {item.batch} ↗
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => handleRemove(item.batch)}
+                style={[styles.traceBtn, { backgroundColor: 'rgba(239,68,68,0.12)', paddingHorizontal: 14, marginTop: 0 }]}
+              >
+                <Text style={[styles.traceBtnText, { color: '#EF4444' }]}>✕ Xóa</Text>
+              </TouchableOpacity>
             </View>
           </View>
-
-          <Text style={[styles.itemName, { color: theme.text }]}>{item.name}</Text>
-
-          <View style={styles.infoRow}>
-            <Text style={[styles.storeText, { color: theme.sub }]}>📍 {item.store}</Text>
-            <Text style={[styles.priceText, { color: theme.accent }]}>{item.price}</Text>
-          </View>
-
-          <TouchableOpacity
-            onPress={() => onSelectBatch && onSelectBatch(item.batch)}
-            style={[styles.traceBtn, { backgroundColor: theme.accentLight }]}
-            activeOpacity={0.8}
-          >
-            <Text style={[styles.traceBtnText, { color: theme.accent }]}>
-              Tra Cứu Lô: {item.batch} ↗
-            </Text>
-          </TouchableOpacity>
-        </View>
-      ))}
+          );
+        })
+      )}
     </View>
   );
 }
