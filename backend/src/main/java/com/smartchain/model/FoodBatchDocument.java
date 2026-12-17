@@ -103,22 +103,24 @@ public class FoodBatchDocument {
     private String productName;
     private String category;
     private String farmName;
+    private String createdBy;
     private Instant harvestDate = Instant.now();
     private String status = "CREATED";
-    private Integer unitCount = 100;
-    private Double unitWeightKg = 0.5;
-    private Double unitPrice = 45000.0;
-    private Integer packageCount = 50;
-    private Double weightPerPackageKg = 10.0;
-    private String packageUnit = "Thùng carton tiêu chuẩn";
-    private Integer unitsPerPackage = 20;
-    private Double totalWeightKg = 500.0;
+    private Integer unitCount;
+    private Double unitWeightKg;
+    private Double unitPrice = 0.0;
+    private Integer packageCount;
+    private Double weightPerPackageKg;
+    private String packageUnit;
+    private Integer unitsPerPackage;
+    private Double totalWeightKg;
     private List<String> standards = new ArrayList<>();
     private List<Map<String, Object>> certifications = new ArrayList<>();
     private Map<String, Object> cultivationDetails = new LinkedHashMap<>();
     private Map<String, Object> dynamicAttributes = new LinkedHashMap<>();
     private Map<String, Object> transportJourney = new LinkedHashMap<>();
     private Map<String, Object> qcInspection = new LinkedHashMap<>();
+    private Map<String, Object> shelfAllocation = new LinkedHashMap<>();
     private List<ItemQrSerial> itemQrSerials = new ArrayList<>();
     private List<Map<String, Object>> scanHistory = new ArrayList<>();
     private Instant createdAt = Instant.now();
@@ -181,6 +183,11 @@ public class FoodBatchDocument {
         this.category = category;
     }
 
+    @JsonProperty("category_code")
+    public String getCategoryCodeSnake() {
+        return category;
+    }
+
     public String getFarmName() {
         return farmName;
     }
@@ -192,6 +199,19 @@ public class FoodBatchDocument {
     @JsonProperty("farm_name")
     public String getFarmNameSnake() {
         return farmName;
+    }
+
+    public String getCreatedBy() {
+        return createdBy;
+    }
+
+    public void setCreatedBy(String createdBy) {
+        this.createdBy = createdBy;
+    }
+
+    @JsonProperty("created_by")
+    public String getCreatedBySnake() {
+        return createdBy;
     }
 
     public Instant getHarvestDate() {
@@ -302,10 +322,15 @@ public class FoodBatchDocument {
     }
 
     public Double getTotalWeightKg() {
-        if (totalWeightKg != null && totalWeightKg > 0) return totalWeightKg;
-        if (packageCount != null && weightPerPackageKg != null) return packageCount * weightPerPackageKg;
-        if (unitCount != null && unitWeightKg != null) return unitCount * unitWeightKg;
-        return 500.0;
+        if (totalWeightKg != null && totalWeightKg > 0)
+            return totalWeightKg;
+        if (packageCount != null && weightPerPackageKg != null && packageCount > 0 && weightPerPackageKg > 0) {
+            return packageCount * weightPerPackageKg;
+        }
+        if (unitCount != null && unitWeightKg != null && unitCount > 0 && unitWeightKg > 0) {
+            return unitCount * unitWeightKg;
+        }
+        return 0.0;
     }
 
     public void setTotalWeightKg(Double totalWeightKg) {
@@ -352,6 +377,9 @@ public class FoodBatchDocument {
     }
 
     public Map<String, Object> getDynamicAttributes() {
+        if (dynamicAttributes == null) {
+            dynamicAttributes = new LinkedHashMap<>();
+        }
         return dynamicAttributes;
     }
 
@@ -361,10 +389,13 @@ public class FoodBatchDocument {
 
     @JsonProperty("dynamic_attributes")
     public Map<String, Object> getDynamicAttributesSnake() {
-        return dynamicAttributes;
+        return getDynamicAttributes();
     }
 
     public Map<String, Object> getTransportJourney() {
+        if (transportJourney == null) {
+            transportJourney = new LinkedHashMap<>();
+        }
         return transportJourney;
     }
 
@@ -372,12 +403,41 @@ public class FoodBatchDocument {
         this.transportJourney = transportJourney;
     }
 
+    @JsonProperty("transport_journey")
+    public Map<String, Object> getTransportJourneySnake() {
+        return getTransportJourney();
+    }
+
     public Map<String, Object> getQcInspection() {
+        if (qcInspection == null) {
+            qcInspection = new LinkedHashMap<>();
+        }
         return qcInspection;
     }
 
     public void setQcInspection(Map<String, Object> qcInspection) {
         this.qcInspection = qcInspection;
+    }
+
+    @JsonProperty("qc_inspection")
+    public Map<String, Object> getQcInspectionSnake() {
+        return getQcInspection();
+    }
+
+    public Map<String, Object> getShelfAllocation() {
+        if (shelfAllocation == null) {
+            shelfAllocation = new LinkedHashMap<>();
+        }
+        return shelfAllocation;
+    }
+
+    public void setShelfAllocation(Map<String, Object> shelfAllocation) {
+        this.shelfAllocation = shelfAllocation;
+    }
+
+    @JsonProperty("shelf_allocation")
+    public Map<String, Object> getShelfAllocationSnake() {
+        return getShelfAllocation();
     }
 
     public List<ItemQrSerial> getItemQrSerials() {
@@ -388,12 +448,22 @@ public class FoodBatchDocument {
         this.itemQrSerials = itemQrSerials;
     }
 
+    @JsonProperty("item_qr_serials")
+    public List<ItemQrSerial> getItemQrSerialsSnake() {
+        return itemQrSerials;
+    }
+
     public Instant getCreatedAt() {
         return createdAt;
     }
 
     public void setCreatedAt(Instant createdAt) {
         this.createdAt = createdAt;
+    }
+
+    @JsonProperty("created_at")
+    public Instant getCreatedAtSnake() {
+        return createdAt;
     }
 
     public List<Map<String, Object>> getScanHistory() {
@@ -407,4 +477,3 @@ public class FoodBatchDocument {
         this.scanHistory = scanHistory;
     }
 }
-

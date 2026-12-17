@@ -10,72 +10,72 @@ import java.time.Instant;
 public class SensorTelemetryDto {
 
     @JsonProperty("device_id")
-    @JsonAlias({"deviceId"})
+    @JsonAlias({ "deviceId" })
     private String deviceId;
 
     @JsonProperty("vehicle_id")
-    @JsonAlias({"vehicleId"})
+    @JsonAlias({ "vehicleId" })
     private String vehicleId;
 
     @JsonProperty("batch_code")
-    @JsonAlias({"batchCode"})
+    @JsonAlias({ "batchCode" })
     private String batchCode;
 
     @JsonProperty("category_code")
-    @JsonAlias({"categoryCode", "category"})
+    @JsonAlias({ "categoryCode", "category" })
     private String categoryCode;
 
     @JsonProperty("product_name")
-    @JsonAlias({"productName"})
+    @JsonAlias({ "productName" })
     private String productName;
 
     @JsonProperty("temperature")
-    @JsonAlias({"temp"})
+    @JsonAlias({ "temp" })
     private Double temperature;
 
     @JsonProperty("humidity")
-    @JsonAlias({"hum"})
+    @JsonAlias({ "hum" })
     private Double humidity;
 
     @JsonProperty("gas_type")
-    @JsonAlias({"gasType"})
+    @JsonAlias({ "gasType" })
     private String gasType;
 
     @JsonProperty("gas_ppm")
-    @JsonAlias({"gas", "gasPpm", "gas_value", "gasValue"})
+    @JsonAlias({ "gas", "gasPpm", "gas_value", "gasValue" })
     private Double gasPpm;
 
     @JsonProperty("weight_kg")
-    @JsonAlias({"weightKg", "weight"})
+    @JsonAlias({ "weightKg", "weight" })
     private Double weightKg;
 
     @JsonProperty("door_open")
-    @JsonAlias({"doorOpen"})
+    @JsonAlias({ "doorOpen" })
     private Boolean doorOpen;
 
     @JsonProperty("relay_cooling")
-    @JsonAlias({"relayCooling"})
+    @JsonAlias({ "relayCooling", "relay_state", "relayState" })
     private Boolean relayCooling;
 
     @JsonProperty("is_breached")
-    @JsonAlias({"isBreached", "breached"})
+    @JsonAlias({ "isBreached", "breached" })
     private Boolean isBreached;
 
     @JsonProperty("alert_status")
-    @JsonAlias({"alertTriggered", "alertStatus"})
+    @JsonAlias({ "alertTriggered", "alertStatus" })
     private String alertTriggered;
 
     @JsonProperty("latitude")
-    @JsonAlias({"lat"})
+    @JsonAlias({ "lat" })
     private Double latitude;
 
     @JsonProperty("longitude")
-    @JsonAlias({"lng", "lon"})
+    @JsonAlias({ "lng", "lon" })
     private Double longitude;
 
     @JsonProperty("recorded_at")
-    @JsonAlias({"recordedAt", "timestamp"})
-    private Instant timestamp = Instant.now();
+    @JsonAlias({ "recordedAt", "timestamp" })
+    private Instant timestamp;
 
     public SensorTelemetryDto() {
     }
@@ -194,7 +194,14 @@ public class SensorTelemetryDto {
     }
 
     public Boolean getIsBreached() {
-        return isBreached != null ? isBreached : (alertTriggered != null && !"NORMAL".equalsIgnoreCase(alertTriggered));
+        if (isBreached != null) {
+            return isBreached;
+        }
+        if (alertTriggered == null) {
+            return false;
+        }
+        String st = alertTriggered.trim().toUpperCase();
+        return !st.isEmpty() && !"NORMAL".equals(st) && !"OK".equals(st) && !"RECOVERY".equals(st);
     }
 
     public void setIsBreached(Boolean isBreached) {
@@ -213,6 +220,11 @@ public class SensorTelemetryDto {
         return relayCooling;
     }
 
+    @JsonProperty("relay_state")
+    public Boolean getRelayState() {
+        return relayCooling;
+    }
+
     public void setRelayCooling(Boolean relayCooling) {
         this.relayCooling = relayCooling;
     }
@@ -226,7 +238,7 @@ public class SensorTelemetryDto {
     }
 
     public Double getLatitude() {
-        return latitude != null ? latitude : 11.4922;
+        return latitude;
     }
 
     public void setLatitude(Double latitude) {
@@ -234,7 +246,7 @@ public class SensorTelemetryDto {
     }
 
     public Double getLongitude() {
-        return longitude != null ? longitude : 107.8245;
+        return longitude;
     }
 
     public void setLongitude(Double longitude) {
@@ -242,7 +254,7 @@ public class SensorTelemetryDto {
     }
 
     public Instant getTimestamp() {
-        return timestamp != null ? timestamp : Instant.now();
+        return timestamp;
     }
 
     public void setTimestamp(Instant timestamp) {
