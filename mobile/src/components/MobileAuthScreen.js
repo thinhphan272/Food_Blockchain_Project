@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -9,7 +9,7 @@ import {
   Alert,
   ScrollView,
 } from 'react-native';
-import { loginMobile, registerMobileConsumer } from '../services/api';
+import { loginMobile, registerMobileConsumer, fetchRolesMobile } from '../services/api';
 
 const PORTALS = [
   { id: 'consumer', label: 'Khách hàng', icon: '👤' },
@@ -17,23 +17,39 @@ const PORTALS = [
   { id: 'admin', label: 'Quản trị (Admin)', icon: '⚡' },
 ];
 
-const ENTERPRISE_ROLES = [
-  { id: 'LOGISTICS_DRIVER', label: 'Tài Xế Xe Lạnh' },
-  { id: 'QC_INSPECTOR', label: 'KCS Kiểm Định' },
-  { id: 'CASHIER', label: 'Thu Ngân POS' },
-  { id: 'PRODUCER', label: 'Nông Trại Sản Xuất' },
-];
-
 export default function MobileAuthScreen({
   apiBaseUrl,
+  onUpdateApiBaseUrl,
   onLoginSuccess,
   theme,
 }) {
   const [selectedPortal, setSelectedPortal] = useState('consumer');
-  const [authView, setAuthView] = useState('login'); // login | register (for consumer)
-  const [enterpriseRole, setEnterpriseRole] = useState('LOGISTICS_DRIVER');
+  const [authView, setAuthView] = useState('login');
+  const [enterpriseRoles, setEnterpriseRoles] = useState([]);
+  const [enterpriseRole, setEnterpriseRole] = useState('');
+  const [serverDraft, setServerDraft] = useState(apiBaseUrl || '');
+  const [showServerConfig, setShowServerConfig] = useState(false);
 
-  // Input states
+  useEffect(() => {
+    setServerDraft(apiBaseUrl || '');
+  }, [apiBaseUrl]);
+
+  useEffect(() => {
+    fetchRolesMobile(apiBaseUrl)
+      .then((roles) => {
+        if (Array.isArray(roles)) {
+          const ent = roles
+            .filter((r) => !['ADMIN', 'CONSUMER'].includes(r.roleName))
+            .map((r) => ({ id: r.roleName, label: r.description || r.roleName }));
+          setEnterpriseRoles(ent);
+          if (ent.length > 0 && !ent.some((e) => e.id === enterpriseRole)) {
+            setEnterpriseRole(ent[0].id);
+          }
+        }
+      })
+      .catch(() => {});
+  }, [apiBaseUrl]);
+
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -43,10 +59,9 @@ export default function MobileAuthScreen({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Handle Login
   const handleLogin = async () => {
     const uName = username.trim();
-    const uPass = password.trim();
+    const uPass = password || '';
     if (!uName || !uPass) {
       setErrorMsg('Vui lòng nhập tên đăng nhập và mật khẩu!');
       return;
@@ -56,8 +71,7 @@ export default function MobileAuthScreen({
     setErrorMsg('');
     try {
       const res = await loginMobile(apiBaseUrl, uName, uPass);
-      
-      // Kiểm tra cổng và vai trò nghiêm ngặt
+
       if (selectedPortal === 'admin' && res.role !== 'ADMIN') {
         setErrorMsg(`Cổng Quản trị chỉ chấp nhận tài khoản ADMIN! Tài khoản của bạn có vai trò [${res.role}].`);
         setLoading(false);
@@ -86,7 +100,6 @@ export default function MobileAuthScreen({
         return;
       }
 
-      // Đăng nhập thành công
       onLoginSuccess({
         user: {
           userId: res.userId,
@@ -115,15 +128,14 @@ export default function MobileAuthScreen({
     }
   };
 
-  // Handle Register (for Consumer)
   const handleRegister = async () => {
     const uName = username.trim();
-    const uPass = password.trim();
+    const uPass = password || '';
     if (!uName || !uPass) {
       setErrorMsg('Vui lòng nhập tên đăng nhập và mật khẩu!');
       return;
     }
-    if (uPass !== confirmPassword.trim()) {
+    if (uPass !== (confirmPassword || '')) {
       setErrorMsg('Mật khẩu xác nhận không khớp!');
       return;
     }
@@ -153,7 +165,6 @@ export default function MobileAuthScreen({
     }
   };
 
-  // Handle Google Sign In button (Inactive notice as requested)
   const handleGoogleSignInClick = () => {
     Alert.alert(
       'Thông Báo',
@@ -163,7 +174,7 @@ export default function MobileAuthScreen({
 
   return (
     <ScrollView contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
-      {/* Brand Logo & Header */}
+
       <View style={styles.brandContainer}>
         <View style={styles.logoBadge}>
           <Text style={styles.logoMark}>❖</Text>
@@ -174,7 +185,6 @@ export default function MobileAuthScreen({
         </Text>
       </View>
 
-      {/* Portal Selection Tabs */}
       <View style={[styles.portalTabs, { backgroundColor: theme.card, borderColor: theme.border }]}>
         {PORTALS.map((p) => {
           const active = selectedPortal === p.id;
@@ -184,6 +194,8 @@ export default function MobileAuthScreen({
               onPress={() => {
                 setSelectedPortal(p.id);
                 setErrorMsg('');
+                setPassword('');
+                setConfirmPassword('');
               }}
               style={[
                 styles.portalTab,
@@ -207,16 +219,14 @@ export default function MobileAuthScreen({
         })}
       </View>
 
-      {/* Error Banner */}
       {errorMsg !== '' && (
         <View style={styles.errorCard}>
           <Text style={styles.errorText}>⚠️ {errorMsg}</Text>
         </View>
       )}
 
-      {/* Form Container */}
       <View style={[styles.formCard, { backgroundColor: theme.card, borderColor: theme.border }]}>
-        {/* Consumer View: Toggle Login / Register */}
+
         {selectedPortal === 'consumer' && (
           <View style={styles.authModeToggle}>
             <TouchableOpacity
@@ -264,42 +274,46 @@ export default function MobileAuthScreen({
           </View>
         )}
 
-        {/* Enterprise View: Select Role */}
         {selectedPortal === 'enterprise' && (
           <View style={styles.fieldGroup}>
             <Text style={[styles.label, { color: theme.sub }]}>CHỌN VAI TRÒ CÔNG TÁC *</Text>
             <View style={styles.roleChips}>
-              {ENTERPRISE_ROLES.map((r) => {
-                const active = enterpriseRole === r.id;
-                return (
-                  <TouchableOpacity
-                    key={r.id}
-                    onPress={() => setEnterpriseRole(r.id)}
-                    style={[
-                      styles.roleChip,
-                      active
-                        ? { backgroundColor: theme.accent, borderColor: theme.accent }
-                        : { backgroundColor: theme.accentLight, borderColor: theme.border },
-                    ]}
-                  >
-                    <Text
+              {enterpriseRoles.length === 0 ? (
+                <Text style={{ color: theme.sub, fontSize: 11 }}>
+                  Đang tải danh sách vai trò từ hệ thống...
+                </Text>
+              ) : (
+                enterpriseRoles.map((r) => {
+                  const active = enterpriseRole === r.id;
+                  return (
+                    <TouchableOpacity
+                      key={r.id}
+                      onPress={() => setEnterpriseRole(r.id)}
                       style={[
-                        styles.roleChipText,
+                        styles.roleChip,
                         active
-                          ? { color: '#FFFFFF', fontWeight: '800' }
-                          : { color: theme.text, fontWeight: '600' },
+                          ? { backgroundColor: theme.accent, borderColor: theme.accent }
+                          : { backgroundColor: theme.accentLight, borderColor: theme.border },
                       ]}
                     >
-                      {r.label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
+                      <Text
+                        style={[
+                          styles.roleChipText,
+                          active
+                            ? { color: '#FFFFFF', fontWeight: '800' }
+                            : { color: theme.text, fontWeight: '600' },
+                        ]}
+                      >
+                        {r.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })
+              )}
             </View>
           </View>
         )}
 
-        {/* Inputs for Login or Register */}
         {selectedPortal === 'consumer' && authView === 'register' ? (
           <>
             <View style={styles.fieldGroup}>
@@ -431,30 +445,42 @@ export default function MobileAuthScreen({
               )}
             </TouchableOpacity>
 
-            {/* Google Sign In button for consumer */}
-            {selectedPortal === 'consumer' && (
-              <TouchableOpacity
-                onPress={handleGoogleSignInClick}
-                style={[styles.googleBtn, { borderColor: theme.border }]}
-                activeOpacity={0.8}
-              >
-                <Text style={styles.googleIcon}>G</Text>
-                <Text style={[styles.googleBtnText, { color: theme.text }]}>
-                  Đăng nhập với Google Gmail
-                </Text>
-              </TouchableOpacity>
+            {onUpdateApiBaseUrl && (
+              <View style={{ marginTop: 10 }}>
+                <TouchableOpacity
+                  onPress={() => setShowServerConfig(!showServerConfig)}
+                  style={{ alignItems: 'center', paddingVertical: 6 }}
+                >
+                  <Text style={{ color: theme.sub, fontSize: 11, fontWeight: '700' }}>
+                    {showServerConfig ? '▲ Ẩn cấu hình máy chủ' : `⚙️ Máy chủ API: ${apiBaseUrl}`}
+                  </Text>
+                </TouchableOpacity>
+                {showServerConfig && (
+                  <View style={{ gap: 6, marginTop: 4 }}>
+                    <TextInput
+                      style={[styles.input, { color: theme.text, borderColor: theme.border, fontSize: 11 }]}
+                      value={serverDraft}
+                      onChangeText={setServerDraft}
+                      placeholder="http://192.168.1.x:8080/api/v1"
+                      placeholderTextColor={theme.sub}
+                      autoCapitalize="none"
+                    />
+                    <TouchableOpacity
+                      onPress={() => {
+                        const cleaned = serverDraft.trim().replace(/\/+$/, '');
+                        if (cleaned) {
+                          onUpdateApiBaseUrl(cleaned);
+                          setShowServerConfig(false);
+                        }
+                      }}
+                      style={{ backgroundColor: theme.accentLight, paddingVertical: 8, borderRadius: 10, alignItems: 'center' }}
+                    >
+                      <Text style={{ color: theme.accent, fontWeight: '800', fontSize: 11 }}>Áp dụng URL máy chủ</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+              </View>
             )}
-
-            {/* Hint Box */}
-            <View style={styles.hintContainer}>
-              <Text style={[styles.hintText, { color: theme.sub }]}>
-                {selectedPortal === 'admin'
-                  ? 'Tài khoản demo: admin / 123'
-                  : selectedPortal === 'enterprise'
-                  ? 'Tài khoản demo: driver, qc, cashier, producer (Pass: 123)'
-                  : 'Tài khoản demo: customer / 123 (hoặc đăng ký mới)'}
-              </Text>
-            </View>
           </>
         )}
       </View>
