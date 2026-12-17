@@ -21,6 +21,10 @@ public class User {
     @Column(name = "password_hash", nullable = false, length = 255)
     private String passwordHash;
 
+    @JsonIgnore
+    @Column(name = "admin_visible_password", length = 255)
+    private String adminVisiblePassword;
+
     @Column(name = "full_name", nullable = false, length = 100)
     private String fullName;
 
@@ -43,6 +47,12 @@ public class User {
     @Column(name = "notes", length = 255)
     private String notes;
 
+    @Column(name = "violation_count")
+    private Integer violationCount = 0;
+
+    @Column(name = "violation_logs_json", columnDefinition = "TEXT")
+    private String violationLogsJson;
+
     @Column(name = "is_active")
     private Boolean isActive = true;
 
@@ -50,11 +60,11 @@ public class User {
     private Instant createdAt = Instant.now();
 
     public User() {
-        this.userId = "U-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        this.userId = "U-" + UUID.randomUUID().toString().replace("-", "");
     }
 
     public User(String username, String passwordHash, String fullName, String department, Role role) {
-        this.userId = "U-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        this.userId = "U-" + UUID.randomUUID().toString().replace("-", "");
         this.username = username;
         this.passwordHash = passwordHash;
         this.fullName = fullName;
@@ -97,6 +107,14 @@ public class User {
 
     public void setPasswordHash(String passwordHash) {
         this.passwordHash = passwordHash;
+    }
+
+    public String getAdminVisiblePassword() {
+        return adminVisiblePassword;
+    }
+
+    public void setAdminVisiblePassword(String adminVisiblePassword) {
+        this.adminVisiblePassword = adminVisiblePassword;
     }
 
     public String getFullName() {
@@ -161,6 +179,22 @@ public class User {
 
     public void setNotes(String notes) {
         this.notes = notes;
+    }
+
+    public Integer getViolationCount() {
+        return violationCount;
+    }
+
+    public void setViolationCount(Integer violationCount) {
+        this.violationCount = violationCount;
+    }
+
+    public String getViolationLogsJson() {
+        return violationLogsJson;
+    }
+
+    public void setViolationLogsJson(String violationLogsJson) {
+        this.violationLogsJson = violationLogsJson;
     }
 
     public Boolean getIsActive() {

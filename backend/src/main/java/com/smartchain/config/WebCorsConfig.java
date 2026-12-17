@@ -24,4 +24,3 @@ public class WebCorsConfig implements WebMvcConfigurer {
         return new BCryptPasswordEncoder();
     }
 }
-

@@ -57,17 +57,17 @@ public class StorageProfile {
     @Column(name = "shelf_life_days")
     @JsonProperty("shelfLifeDays")
     @JsonAlias({"shelf_life_days", "maxAllowedMinutesOut"})
-    private Integer shelfLifeDays = 7;
+    private Integer shelfLifeDays;
 
     @Column(name = "base_shelf_life_hours")
     @JsonProperty("baseShelfLifeHours")
     @JsonAlias({"base_shelf_life_hours"})
-    private Integer baseShelfLifeHours = 168;
+    private Integer baseShelfLifeHours;
 
     @Column(name = "arrhenius_activation_energy")
     @JsonProperty("arrheniusActivationEnergy")
     @JsonAlias({"arrhenius_activation_energy", "activationEnergy"})
-    private Double arrheniusActivationEnergy = 65.5;
+    private Double arrheniusActivationEnergy;
 
     @Column(name = "updated_at")
     private LocalDateTime updatedAt = LocalDateTime.now();
@@ -103,7 +103,7 @@ public class StorageProfile {
         this.gasType = gasType;
         this.maxGas = maxGas;
         this.baseShelfLifeHours = baseShelfLifeHours;
-        this.shelfLifeDays = (baseShelfLifeHours != null) ? baseShelfLifeHours / 24 : 7;
+        this.shelfLifeDays = (baseShelfLifeHours != null) ? Math.max(1, (int) Math.round(baseShelfLifeHours / 24.0)) : 7;
         this.arrheniusActivationEnergy = arrheniusActivationEnergy;
         this.updatedAt = LocalDateTime.now();
     }
@@ -179,9 +179,6 @@ public class StorageProfile {
 
     public void setShelfLifeDays(Integer shelfLifeDays) {
         this.shelfLifeDays = shelfLifeDays;
-        if (shelfLifeDays != null) {
-            this.baseShelfLifeHours = shelfLifeDays * 24;
-        }
     }
 
     public Integer getBaseShelfLifeHours() {
@@ -191,9 +188,6 @@ public class StorageProfile {
 
     public void setBaseShelfLifeHours(Integer baseShelfLifeHours) {
         this.baseShelfLifeHours = baseShelfLifeHours;
-        if (baseShelfLifeHours != null) {
-            this.shelfLifeDays = baseShelfLifeHours / 24;
-        }
     }
 
     public Double getArrheniusActivationEnergy() {

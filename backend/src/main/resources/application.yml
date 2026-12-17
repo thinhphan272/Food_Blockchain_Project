@@ -61,10 +61,12 @@ spring:
 # Cấu hình MQTT Broker (Mặc định kết nối Public HiveMQ Broker đồng bộ với Wokwi ESP32)
 mqtt:
   broker: ${MQTT_BROKER_URL:tcp://${MQTT_HOST:broker.hivemq.com}:${MQTT_PORT:1883}}
+  username: ${MQTT_USERNAME:}
+  password: ${MQTT_PASSWORD:}
   clientId: smartchain-backend-service
   defaultTopic: smartchain/telemetry/#
 
-# Cấu hình JWT
+# Cấu hình JWT (BẮT BUỘC truyền JWT_SECRET trên môi trường production)
 jwt:
-  secret: ${JWT_SECRET:SmartChainSecretKeyForSupermarketTraceability2026SuperSecureKey!}
+  secret: ${JWT_SECRET:SmartChainDevOnlyKeyChangeInProdMinimum32Bytes2026!}
   expirationMs: ${JWT_EXPIRATION_MS:86400000}

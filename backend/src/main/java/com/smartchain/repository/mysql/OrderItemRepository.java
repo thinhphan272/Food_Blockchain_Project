@@ -12,4 +12,3 @@ public interface OrderItemRepository extends JpaRepository<OrderItem, String> {
     List<OrderItem> findByBatchCode(String batchCode);
     List<OrderItem> findByStatus(String status);
 }
-
