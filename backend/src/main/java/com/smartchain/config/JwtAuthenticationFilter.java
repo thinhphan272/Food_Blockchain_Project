@@ -1,5 +1,7 @@
 package com.smartchain.config;
 
+import com.smartchain.entity.User;
+import com.smartchain.repository.mysql.UserRepository;
 import com.smartchain.service.JwtService;
 import io.jsonwebtoken.Claims;
 import jakarta.servlet.FilterChain;
@@ -15,18 +17,17 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Optional;
 
-/**
- * Bộ lọc xác thực JWT (OncePerRequestFilter) kiểm tra chữ ký HMAC-SHA256
- * và phân quyền RBAC trên từng HTTP Request.
- */
 @Component
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private final JwtService jwtService;
+    private final UserRepository userRepository;
 
-    public JwtAuthenticationFilter(JwtService jwtService) {
+    public JwtAuthenticationFilter(JwtService jwtService, UserRepository userRepository) {
         this.jwtService = jwtService;
+        this.userRepository = userRepository;
     }
 
     @Override
@@ -41,21 +42,24 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 try {
                     Claims claims = jwtService.parseToken(token);
                     String username = claims.getSubject();
-                    String role = claims.get("role", String.class);
-                    if (username != null && role != null && SecurityContextHolder.getContext().getAuthentication() == null) {
-                        List<SimpleGrantedAuthority> authorities = List.of(
-                                new SimpleGrantedAuthority("ROLE_" + role),
-                                new SimpleGrantedAuthority(role)
-                        );
-                        UsernamePasswordAuthenticationToken authToken =
-                                new UsernamePasswordAuthenticationToken(username, null, authorities);
-                        authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
-                        SecurityContextHolder.getContext().setAuthentication(authToken);
+                    if (username != null && SecurityContextHolder.getContext().getAuthentication() == null) {
+                        Optional<User> userOpt = userRepository.findByUsernameIgnoreCase(username);
+                        if (userOpt.isPresent() && Boolean.TRUE.equals(userOpt.get().getIsActive())) {
+                            User dbUser = userOpt.get();
+                            String liveRole = dbUser.getRoleName();
+                            List<SimpleGrantedAuthority> authorities = List.of(
+                                    new SimpleGrantedAuthority("ROLE_" + liveRole),
+                                    new SimpleGrantedAuthority(liveRole)
+                            );
+                            UsernamePasswordAuthenticationToken authToken =
+                                    new UsernamePasswordAuthenticationToken(dbUser.getUsername(), null, authorities);
+                            authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+                            SecurityContextHolder.getContext().setAuthentication(authToken);
+                        } else {
+                            SecurityContextHolder.clearContext();
+                        }
                     }
                 } catch (Exception ex) {
-                    // Token không hợp lệ hoặc đã hết hạn: Làm sạch SecurityContext
-                    // Cho phép filterChain tiếp tục để các endpoint public (GET /batches, /profiles, /trace...)
-                    // vẫn tải được dữ liệu bình thường mà không làm tê liệt giao diện
                     SecurityContextHolder.clearContext();
                 }
             }
@@ -64,4 +68,3 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 }
-
