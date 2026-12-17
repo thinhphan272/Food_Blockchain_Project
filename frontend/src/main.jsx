@@ -1,5 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import 'leaflet/dist/leaflet.css';
 import App from './App.jsx';
 import './index.css';
 
@@ -21,11 +22,11 @@ class GlobalErrorBoundary extends React.Component {
     if (this.state.hasError) {
       return (
         <div className="min-h-screen bg-[#FFFBF8] dark:bg-[#120D0A] flex items-center justify-center p-6 text-center font-sans">
-          <div className="max-w-md w-full bg-white dark:bg-[#1C140F] rounded-3xl p-8 border border-orange-200 dark:border-orange-500/20 shadow-xl">
-            <div className="w-16 h-16 bg-red-100 dark:bg-red-500/20 text-red-500 rounded-2xl flex items-center justify-center mx-auto mb-4 text-2xl font-black">
+          <div className="max-w-md w-full bg-white dark:bg-[#1C140F] rounded-xl p-8 border border-orange-200 dark:border-orange-500/20 shadow-xl">
+            <div className="w-16 h-16 bg-red-100 dark:bg-red-500/20 text-red-500 rounded-lg flex items-center justify-center mx-auto mb-4 text-2xl font-semibold">
               !
             </div>
-            <h2 className="text-xl font-black text-[#1A1A1A] dark:text-[#F5F5F5]">
+            <h2 className="text-xl font-semibold text-[#1A1A1A] dark:text-[#F5F5F5]">
               Đã phục hồi sau sự cố hiển thị
             </h2>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-2">
@@ -49,7 +50,7 @@ class GlobalErrorBoundary extends React.Component {
                   this.setState({ hasError: false, error: null });
                   window.location.reload();
                 }}
-                className="w-full py-3 bg-[#F95716] text-white rounded-2xl font-bold text-xs shadow-md hover:brightness-105 cursor-pointer"
+                className="w-full py-3 bg-[#F95716] text-white rounded-lg font-bold text-xs shadow-md hover:brightness-105 cursor-pointer"
               >
                 Tải lại trang & Quay về Tổng quan
               </button>
