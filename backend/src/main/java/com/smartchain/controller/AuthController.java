@@ -1,12 +1,18 @@
 package com.smartchain.controller;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.smartchain.entity.Role;
 import com.smartchain.entity.User;
+import com.smartchain.model.FoodBatchDocument;
 import com.smartchain.repository.mysql.RoleRepository;
 import com.smartchain.repository.mysql.UserRepository;
+import com.smartchain.service.BlockchainLedgerService;
 import com.smartchain.service.JwtService;
+import com.smartchain.service.Neo4jSupplyChainService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -17,12 +23,10 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestTemplate;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
-import java.util.UUID;
+import java.util.*;
 
 @RestController
 @RequestMapping("/api/v1/auth")
@@ -30,40 +34,122 @@ import java.util.UUID;
 public class AuthController {
 
     private static final Logger log = LoggerFactory.getLogger(AuthController.class);
+    private static final Set<String> CANONICAL_ROLES = Set.of(
+            "ADMIN", "PRODUCER", "QC_INSPECTOR", "LOGISTICS_DRIVER",
+            "SHELF_OPERATOR", "CASHIER", "CONSUMER"
+    );
+    private static final Set<String> ACTIVE_TRANSIT_STATUSES = Set.of(
+            "ASSIGNED_PENDING", "READY_FOR_PICKUP", "IN_TRANSIT"
+    );
+    private static final Set<String> PRODUCER_ACTIVE_STATUSES = Set.of(
+            "CREATED", "ASSIGNED_PENDING", "READY_FOR_PICKUP", "IN_TRANSIT",
+            "DELIVERED", "ARRIVED_AT_STORE", "QC_ACCEPTED", "ON_SHELF", "RECALL_PENDING_PRODUCER"
+    );
+
+    @Value("${google.oauth.client-id:${VITE_GOOGLE_CLIENT_ID:}}")
+    private String configuredGoogleClientId;
 
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
+    private final BlockchainLedgerService blockchainLedgerService;
+    private final Neo4jSupplyChainService neo4jSupplyChainService;
+    private final ObjectMapper objectMapper = new ObjectMapper();
 
     public AuthController(UserRepository userRepository,
                           RoleRepository roleRepository,
                           PasswordEncoder passwordEncoder,
-                          JwtService jwtService) {
+                          JwtService jwtService,
+                          BlockchainLedgerService blockchainLedgerService,
+                          Neo4jSupplyChainService neo4jSupplyChainService) {
         this.userRepository = userRepository;
         this.roleRepository = roleRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
+        this.blockchainLedgerService = blockchainLedgerService;
+        this.neo4jSupplyChainService = neo4jSupplyChainService;
+    }
+
+    private static String safeStr(Map<?, ?> payload, String key) {
+        if (payload == null) return "";
+        Object val = payload.get(key);
+        return val != null ? String.valueOf(val).trim() : "";
+    }
+
+    private static String safeRawPassword(Map<?, ?> payload, String key) {
+        if (payload == null) return "";
+        Object val = payload.get(key);
+        return val != null ? String.valueOf(val) : "";
+    }
+
+    private static String validatePasswordStrength(String password) {
+        if (password == null || password.length() <= 8) {
+            return "Mật khẩu phải dài trên 8 ký tự (tối thiểu 9 ký tự), gồm ít nhất 1 chữ in hoa, 1 chữ số và 1 ký tự đặc biệt!";
+        }
+        boolean hasUpper = password.chars().anyMatch(Character::isUpperCase);
+        boolean hasDigit = password.chars().anyMatch(Character::isDigit);
+        boolean hasSpecial = password.chars().anyMatch(c -> !Character.isLetterOrDigit(c) && !Character.isWhitespace(c));
+        if (!hasUpper || !hasDigit || !hasSpecial) {
+            return "Mật khẩu phải dài trên 8 ký tự (tối thiểu 9 ký tự), gồm ít nhất 1 chữ in hoa, 1 chữ số và 1 ký tự đặc biệt!";
+        }
+        return null;
+    }
+
+    private static String clamp(String val, int maxLen) {
+        if (val == null) return "";
+        return val.length() > maxLen ? val.substring(0, maxLen) : val;
+    }
+
+    private static boolean isEmailVerified(Map<?, ?> gData) {
+        if (gData == null) return false;
+        Object ev = gData.get("email_verified");
+        if (ev instanceof Boolean b) return b;
+        if (ev != null) return "true".equalsIgnoreCase(String.valueOf(ev).trim());
+        return false;
+    }
+
+    private List<String> findActiveBatchesOwnedByUser(User user) {
+        String uname = user.getUsername() != null ? user.getUsername().trim().toLowerCase() : "";
+        String plate = user.getAssignedEntity() != null
+                ? user.getAssignedEntity().replaceAll("(?i)^Xe\\s*(tải|đông\\s*lạnh)?\\s*", "").trim().toUpperCase()
+                : "";
+        String role = user.getRoleName();
+        return blockchainLedgerService.findAllBatches().stream()
+                .filter(b -> {
+                    String st = b.getStatus() != null ? b.getStatus().toUpperCase() : "";
+                    if ("LOGISTICS_DRIVER".equalsIgnoreCase(role)) {
+                        if (!ACTIVE_TRANSIT_STATUSES.contains(st)) return false;
+                        Map<String, Object> tj = b.getTransportJourney();
+                        String drvU = tj != null ? String.valueOf(tj.getOrDefault("driver_username", "")).trim().toLowerCase() : "";
+                        String vp = tj != null ? String.valueOf(tj.getOrDefault("vehicle_plate", "")).trim().toUpperCase() : "";
+                        return (!uname.isEmpty() && uname.equals(drvU)) || (!plate.isEmpty() && plate.equals(vp));
+                    }
+                    if ("PRODUCER".equalsIgnoreCase(role)) {
+                        if (!PRODUCER_ACTIVE_STATUSES.contains(st)) return false;
+                        String cb = b.getCreatedBy() != null ? b.getCreatedBy().trim().toLowerCase() : "";
+                        return !uname.isEmpty() && uname.equals(cb);
+                    }
+                    return false;
+                })
+                .map(FoodBatchDocument::getBatchCode)
+                .toList();
     }
 
     @PostMapping("/login")
-    public ResponseEntity<?> login(@RequestBody Map<String, String> payload) {
-        String username = payload.getOrDefault("username", "").trim();
-        String password = payload.getOrDefault("password", "").trim();
+    public ResponseEntity<?> login(@RequestBody(required = false) Map<String, Object> payload) {
+        String username = safeStr(payload, "username");
+        String password = safeRawPassword(payload, "password");
 
-        // Hỗ trợ bí danh thân thiện (aliases) cho người dùng khi kiểm thử nhanh
-        String lookupUser = username;
-        if ("driver".equalsIgnoreCase(username)) lookupUser = "driver_01";
-        else if ("producer".equalsIgnoreCase(username)) lookupUser = "farm_dalat";
-        else if ("qc".equalsIgnoreCase(username) || "qc_inspector".equalsIgnoreCase(username)) lookupUser = "qc_gate";
-        else if ("inbound".equalsIgnoreCase(username) || "warehouse".equalsIgnoreCase(username) || "thukho".equalsIgnoreCase(username)) lookupUser = "inbound_01";
-        else if ("shelf".equalsIgnoreCase(username) || "shelf_operator".equalsIgnoreCase(username)) lookupUser = "shelf_staff";
-        else if ("cashier".equalsIgnoreCase(username) || "pos".equalsIgnoreCase(username)) lookupUser = "pos_01";
-
-        Optional<User> userOpt = userRepository.findByUsername(lookupUser);
-        if (userOpt.isEmpty()) {
-            userOpt = userRepository.findByUsername(username);
+        if (username.isEmpty() || password.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "MISSING_CREDENTIALS",
+                    "message", "Vui lòng nhập đầy đủ Tên đăng nhập và Mật khẩu!"
+            ));
         }
+
+        Optional<User> userOpt = userRepository.findByUsernameIgnoreCase(username);
         if (userOpt.isEmpty()) {
             return ResponseEntity.status(401).body(Map.of(
                     "status", "ERROR",
@@ -81,7 +167,6 @@ public class AuthController {
             ));
         }
 
-        // Xác thực mật khẩu qua BCryptPasswordEncoder
         boolean passwordValid = passwordEncoder.matches(password, user.getPasswordHash());
         if (!passwordValid) {
             return ResponseEntity.status(401).body(Map.of(
@@ -112,14 +197,17 @@ public class AuthController {
     }
 
     @PostMapping("/google")
-    public ResponseEntity<?> googleSignIn(@RequestBody Map<String, String> payload) {
-        String email = payload.getOrDefault("email", "").trim().toLowerCase();
-        String name = payload.getOrDefault("name", "").trim();
-        String picture = payload.getOrDefault("picture", "").trim();
-        String accessToken = payload.getOrDefault("accessToken", "").trim();
-        String idToken = payload.getOrDefault("idToken", payload.getOrDefault("credential", "")).trim();
+    public ResponseEntity<?> googleSignIn(@RequestBody(required = false) Map<String, Object> payload) {
+        String email = "";
+        String name = safeStr(payload, "name");
+        String picture = safeStr(payload, "picture");
+        String accessToken = safeStr(payload, "accessToken");
+        String idToken = safeStr(payload, "idToken");
+        if (idToken.isEmpty()) {
+            idToken = safeStr(payload, "credential");
+        }
 
-        // 1. Xác thực bảo mật trực tiếp với Google API nếu có accessToken hoặc idToken thật
+        boolean verifiedByGoogle = false;
         if (!accessToken.isEmpty()) {
             try {
                 RestTemplate rest = new RestTemplate();
@@ -133,76 +221,117 @@ public class AuthController {
                         Map.class
                 );
                 if (gRes.getStatusCode().is2xxSuccessful() && gRes.getBody() != null) {
-                    Map<String, Object> gData = gRes.getBody();
-                    if (gData.containsKey("email")) {
-                        email = String.valueOf(gData.get("email")).toLowerCase();
+                    Map<?, ?> gData = gRes.getBody();
+                    if (gData.get("email") != null && isEmailVerified(gData)) {
+                        email = String.valueOf(gData.get("email")).trim().toLowerCase();
+                        verifiedByGoogle = !email.isEmpty();
                     }
-                    if (gData.containsKey("name")) {
-                        name = String.valueOf(gData.get("name"));
+                    if (gData.get("name") != null) {
+                        name = String.valueOf(gData.get("name")).trim();
                     }
-                    if (gData.containsKey("picture")) {
-                        picture = String.valueOf(gData.get("picture"));
+                    if (gData.get("picture") != null) {
+                        picture = String.valueOf(gData.get("picture")).trim();
                     }
-                    log.info("[GOOGLE-AUTH] Xác thực thành công tài khoản Google thật qua Google API: email={}, name={}", email, name);
                 }
             } catch (Exception ex) {
                 log.warn("[GOOGLE-AUTH] Không thể gọi Google UserInfo API với accessToken: {}", ex.getMessage());
             }
-        } else if (!idToken.isEmpty()) {
+        }
+        if (!verifiedByGoogle && !idToken.isEmpty()) {
             try {
                 RestTemplate rest = new RestTemplate();
+                String encodedToken = URLEncoder.encode(idToken, StandardCharsets.UTF_8);
                 ResponseEntity<Map> gRes = rest.getForEntity(
-                        "https://oauth2.googleapis.com/tokeninfo?id_token=" + idToken,
+                        "https://oauth2.googleapis.com/tokeninfo?id_token=" + encodedToken,
                         Map.class
                 );
                 if (gRes.getStatusCode().is2xxSuccessful() && gRes.getBody() != null) {
-                    Map<String, Object> gData = gRes.getBody();
-                    if (gData.containsKey("email")) {
-                        email = String.valueOf(gData.get("email")).toLowerCase();
+                    Map<?, ?> gData = gRes.getBody();
+                    String aud = gData.get("aud") != null ? String.valueOf(gData.get("aud")).trim() : "";
+                    String azp = gData.get("azp") != null ? String.valueOf(gData.get("azp")).trim() : "";
+                    boolean audienceOk = configuredGoogleClientId == null || configuredGoogleClientId.isBlank()
+                            || configuredGoogleClientId.equals(aud) || configuredGoogleClientId.equals(azp);
+                    if (audienceOk && gData.get("email") != null && isEmailVerified(gData)) {
+                        email = String.valueOf(gData.get("email")).trim().toLowerCase();
+                        verifiedByGoogle = !email.isEmpty();
+                    } else if (!audienceOk) {
+                        log.warn("[GOOGLE-AUTH] Client ID audience mismatch: aud={}", aud);
                     }
-                    if (gData.containsKey("name")) {
-                        name = String.valueOf(gData.get("name"));
+                    if (gData.get("name") != null) {
+                        name = String.valueOf(gData.get("name")).trim();
                     }
-                    if (gData.containsKey("picture")) {
-                        picture = String.valueOf(gData.get("picture"));
+                    if (gData.get("picture") != null) {
+                        picture = String.valueOf(gData.get("picture")).trim();
                     }
-                    log.info("[GOOGLE-AUTH] Xác thực thành công id_token thật từ Google: email={}, name={}", email, name);
                 }
             } catch (Exception ex) {
                 log.warn("[GOOGLE-AUTH] Không thể xác thực id_token qua Google TokenInfo API: {}", ex.getMessage());
             }
         }
 
-        if (email.isEmpty()) {
-            return ResponseEntity.badRequest().body(Map.of(
+        if (!verifiedByGoogle || email.isEmpty()) {
+            return ResponseEntity.status(401).body(Map.of(
                     "status", "ERROR",
-                    "error", "EMAIL_REQUIRED",
-                    "message", "Địa chỉ Gmail không được để trống hoặc token Google không hợp lệ!"
+                    "error", "GOOGLE_TOKEN_INVALID",
+                    "message", "Xác thực Google OAuth thất bại, email chưa được Google xác minh hoặc token không khớp Client ID!"
             ));
         }
 
-        String username = email.split("@")[0].replaceAll("[^a-z0-9_]", "_");
-        Optional<User> userOpt = userRepository.findByUsername(username);
-        User user;
-        if (userOpt.isPresent()) {
-            user = userOpt.get();
+        String baseUsername = email.split("@")[0].replaceAll("[^a-z0-9_]", "_");
+        if (baseUsername.isEmpty()) {
+            baseUsername = "user";
+        }
+        String emailSuffix = Integer.toHexString(email.hashCode());
+        String expectedNotes = "Google OAuth: " + email;
+        String baseClamped = clamp(baseUsername, 38);
+        String googleScopedUsername = clamp("g_" + baseClamped + "_" + emailSuffix, 50);
+
+        User user = null;
+        Optional<User> scopedOpt = userRepository.findByUsernameIgnoreCase(googleScopedUsername);
+        if (scopedOpt.isPresent()) {
+            user = scopedOpt.get();
+        } else {
+            Optional<User> legacyOpt = userRepository.findByUsernameIgnoreCase(clamp(baseUsername, 50));
+            if (legacyOpt.isPresent()) {
+                User candidate = legacyOpt.get();
+                String existingRole = candidate.getRoleName();
+                String existingNotes = candidate.getNotes() != null ? candidate.getNotes() : "";
+                boolean isGenuineGoogleConsumer = "CONSUMER".equalsIgnoreCase(existingRole)
+                        && existingNotes.equalsIgnoreCase(expectedNotes);
+                if (isGenuineGoogleConsumer) {
+                    user = candidate;
+                }
+            }
+        }
+
+        String finalUsername = (user != null) ? user.getUsername() : googleScopedUsername;
+
+        if (user != null) {
+            if (!Boolean.TRUE.equals(user.getIsActive())) {
+                return ResponseEntity.status(403).body(Map.of(
+                        "status", "ERROR",
+                        "error", "ACCOUNT_DISABLED",
+                        "message", "Tài khoản đã bị tạm khóa hoặc vô hiệu hóa!"
+                ));
+            }
             if (!name.isEmpty() && (user.getFullName() == null || user.getFullName().contains("Google User"))) {
-                user.setFullName(name);
+                user.setFullName(clamp(name, 100));
                 userRepository.save(user);
             }
         } else {
             Role consumerRole = roleRepository.findByRoleName("CONSUMER")
                     .orElseGet(() -> roleRepository.save(new Role("CONSUMER", "Khách hàng Tiêu dùng Quét mã QR")));
             user = new User(
-                    username,
+                    finalUsername,
                     passwordEncoder.encode("google_oauth_" + UUID.randomUUID()),
-                    name.isEmpty() ? ("Google User (" + username + ")") : name,
+                    clamp(name.isEmpty() ? ("Google User (" + finalUsername + ")") : name, 100),
                     "Public Consumer",
                     consumerRole
             );
-            user.setPhone(payload.getOrDefault("phone", "0988-GMAIL-USER"));
+            user.setPhone(clamp(safeStr(payload, "phone"), 30));
+            user.setAssignedEntity(clamp(email, 100));
             user.setIsActive(true);
-            user.setNotes("Tài khoản xác thực chính chủ qua Google Identity Services: " + email);
+            user.setNotes(clamp(expectedNotes, 255));
             user = userRepository.save(user);
         }
 
@@ -216,6 +345,10 @@ public class AuthController {
         response.put("username", user.getUsername());
         response.put("fullName", user.getFullName());
         response.put("department", user.getDepartment());
+        response.put("phone", user.getPhone() != null ? user.getPhone() : "");
+        response.put("identityCard", user.getIdentityCard() != null ? user.getIdentityCard() : "");
+        response.put("assignedEntity", user.getAssignedEntity() != null ? user.getAssignedEntity() : email);
+        response.put("notes", user.getNotes() != null ? user.getNotes() : "");
         response.put("email", email);
         response.put("picture", picture);
         response.put("role", roleName);
@@ -226,12 +359,15 @@ public class AuthController {
     }
 
     @PostMapping("/register")
-    public ResponseEntity<?> register(@RequestBody Map<String, String> payload) {
-        String username = payload.getOrDefault("username", "").trim();
-        String password = payload.getOrDefault("password", "123").trim();
-        String fullName = payload.getOrDefault("fullName", username).trim();
-        String department = payload.getOrDefault("department", "Operations").trim();
-        String roleName = payload.getOrDefault("role", "CONSUMER").trim().toUpperCase();
+    public ResponseEntity<?> register(@RequestBody(required = false) Map<String, Object> payload) {
+        String username = safeStr(payload, "username");
+        String password = safeRawPassword(payload, "password");
+        String rawFullName = safeStr(payload, "fullName");
+        String fullName = rawFullName.isEmpty() ? username : rawFullName;
+        String rawDept = safeStr(payload, "department");
+        String department = rawDept.isEmpty() ? "Public Consumer" : rawDept;
+        String rawRole = safeStr(payload, "role").toUpperCase();
+        final String roleName = rawRole.isEmpty() ? "CONSUMER" : rawRole;
 
         if (username.isEmpty() || password.isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of(
@@ -240,35 +376,53 @@ public class AuthController {
             ));
         }
 
-        // Quy tắc phân quyền doanh nghiệp:
-        // Cổng công khai chỉ cho phép đăng ký tài khoản Khách hàng (CONSUMER).
-        // Mọi tài khoản doanh nghiệp (PRODUCER, LOGISTICS_DRIVER, QC_INSPECTOR, SHELF_OPERATOR, CASHIER, ADMIN)
-        // bắt buộc phải do Quản trị viên (ADMIN) đã đăng nhập tạo.
-        if (!"CONSUMER".equalsIgnoreCase(roleName)) {
-            Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-            boolean isAdminCaller = auth != null && auth.getAuthorities().stream()
-                    .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
-            if (!isAdminCaller) {
-                if ("ADMIN".equalsIgnoreCase(roleName)) {
-                    return ResponseEntity.status(403).body(Map.of(
-                            "status", "ERROR",
-                            "error", "ADMIN_SELF_REGISTRATION_FORBIDDEN",
-                            "message", "Nghiêm cấm tự đăng ký tài khoản Quản trị viên (ADMIN)!"
-                    ));
-                }
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        boolean isAdminCaller = auth != null && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+
+        if (!"CONSUMER".equalsIgnoreCase(roleName) && !isAdminCaller) {
+            if ("ADMIN".equalsIgnoreCase(roleName)) {
                 return ResponseEntity.status(403).body(Map.of(
                         "status", "ERROR",
-                        "error", "ENTERPRISE_ROLE_RESTRICTED",
-                        "message", "Chỉ được phép tự đăng ký tài khoản Khách hàng (CONSUMER). Tài khoản Doanh nghiệp phải do Quản trị viên (ADMIN) cấp phát!"
+                        "error", "ADMIN_SELF_REGISTRATION_FORBIDDEN",
+                        "message", "Nghiêm cấm tự đăng ký tài khoản Quản trị viên (ADMIN)!"
                 ));
             }
+            return ResponseEntity.status(403).body(Map.of(
+                    "status", "ERROR",
+                    "error", "ENTERPRISE_ROLE_RESTRICTED",
+                    "message", "Chỉ được phép tự đăng ký tài khoản Khách hàng (CONSUMER). Tài khoản Doanh nghiệp phải do Quản trị viên (ADMIN) cấp phát!"
+            ));
         }
 
-        if (userRepository.existsByUsername(username)) {
+        String pwdError = validatePasswordStrength(password);
+        if (pwdError != null) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "WEAK_PASSWORD",
+                    "message", pwdError
+            ));
+        }
+        if (username.length() > 50 || fullName.length() > 100) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "message", "Tên đăng nhập tối đa 50 ký tự và Họ tên tối đa 100 ký tự!"
+            ));
+        }
+
+        if (userRepository.existsByUsernameIgnoreCase(username)) {
             return ResponseEntity.status(409).body(Map.of(
                     "status", "ERROR",
                     "error", "USERNAME_ALREADY_EXISTS",
                     "message", "Tài khoản '" + username + "' đã tồn tại trên hệ thống, vui lòng chọn tên đăng nhập khác!"
+            ));
+        }
+
+        if (!CANONICAL_ROLES.contains(roleName)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_ROLE",
+                    "message", "Vai trò không hợp lệ: " + roleName
             ));
         }
 
@@ -279,13 +433,20 @@ public class AuthController {
                 username,
                 passwordEncoder.encode(password),
                 fullName,
-                department,
+                clamp(department, 50),
                 role
         );
-        newUser.setPhone(payload.getOrDefault("phone", "").trim());
-        newUser.setIdentityCard(payload.getOrDefault("identityCard", "").trim());
-        newUser.setAssignedEntity(payload.getOrDefault("assignedEntity", "").trim());
-        newUser.setNotes(payload.getOrDefault("notes", "").trim());
+        newUser.setAdminVisiblePassword(password);
+        newUser.setPhone(clamp(safeStr(payload, "phone"), 30));
+        newUser.setIdentityCard(clamp(safeStr(payload, "identityCard"), 30));
+
+        if (isAdminCaller) {
+            newUser.setAssignedEntity(clamp(safeStr(payload, "assignedEntity"), 100));
+            newUser.setNotes(clamp(safeStr(payload, "notes"), 255));
+        } else {
+            newUser.setAssignedEntity("Khách Hàng Tự Đăng Ký");
+            newUser.setNotes("Self Registered Consumer");
+        }
         newUser.setIsActive(true);
         newUser.setCreatedAt(Instant.now());
         User saved = userRepository.save(newUser);
@@ -308,16 +469,113 @@ public class AuthController {
         return ResponseEntity.status(201).body(response);
     }
 
+    @PostMapping("/users")
+    public ResponseEntity<?> adminCreateUser(@RequestBody(required = false) Map<String, Object> payload) {
+        String username = safeStr(payload, "username");
+        String password = safeRawPassword(payload, "password");
+        String fullName = safeStr(payload, "fullName");
+        String department = safeStr(payload, "department");
+        String roleName = safeStr(payload, "role").toUpperCase();
+
+        if (username.isEmpty() || password.isEmpty() || fullName.isEmpty() || roleName.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "message", "Vui lòng nhập đầy đủ Tên đăng nhập, Mật khẩu, Họ tên và Vai trò!"
+            ));
+        }
+        String createPwdError = validatePasswordStrength(password);
+        if (createPwdError != null) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "WEAK_PASSWORD",
+                    "message", createPwdError
+            ));
+        }
+        if (username.length() > 50 || fullName.length() > 100) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "message", "Tên đăng nhập tối đa 50 ký tự và Họ tên tối đa 100 ký tự!"
+            ));
+        }
+
+        if (!CANONICAL_ROLES.contains(roleName)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_ROLE",
+                    "message", "Vai trò không hợp lệ: " + roleName
+            ));
+        }
+        if (userRepository.existsByUsernameIgnoreCase(username)) {
+            return ResponseEntity.status(409).body(Map.of(
+                    "status", "ERROR",
+                    "error", "USERNAME_ALREADY_EXISTS",
+                    "message", "Tài khoản '" + username + "' đã tồn tại trên hệ thống, vui lòng chọn tên đăng nhập khác!"
+            ));
+        }
+
+        Role role = roleRepository.findByRoleName(roleName)
+                .orElseGet(() -> roleRepository.save(new Role(roleName, "Vai trò " + roleName)));
+
+        User newUser = new User(
+                username,
+                passwordEncoder.encode(password),
+                fullName,
+                clamp(department.isEmpty() ? roleName : department, 50),
+                role
+        );
+        newUser.setAdminVisiblePassword(password);
+        newUser.setPhone(clamp(safeStr(payload, "phone"), 30));
+        newUser.setIdentityCard(clamp(safeStr(payload, "identityCard"), 30));
+        newUser.setAssignedEntity(clamp(safeStr(payload, "assignedEntity"), 100));
+        newUser.setNotes(clamp(safeStr(payload, "notes"), 255));
+        newUser.setIsActive(true);
+        newUser.setCreatedAt(Instant.now());
+        User saved = userRepository.save(newUser);
+
+        Map<String, Object> response = new HashMap<>();
+        response.put("status", "SUCCESS");
+        response.put("message", "Cấp phát tài khoản mới thành công trên MySQL!");
+        response.put("userId", saved.getUserId());
+        response.put("username", saved.getUsername());
+        response.put("fullName", saved.getFullName());
+        response.put("department", saved.getDepartment());
+        response.put("phone", saved.getPhone());
+        response.put("identityCard", saved.getIdentityCard());
+        response.put("assignedEntity", saved.getAssignedEntity());
+        response.put("notes", saved.getNotes());
+        response.put("role", role.getRoleName());
+        response.put("isActive", saved.getIsActive());
+        response.put("createdAt", saved.getCreatedAt());
+        return ResponseEntity.status(201).body(response);
+    }
+
     @PatchMapping("/users/{userId}/status")
-    public ResponseEntity<?> updateUserStatus(@PathVariable String userId, @RequestBody Map<String, Object> payload) {
+    public ResponseEntity<?> updateUserStatus(@PathVariable String userId,
+                                              @RequestBody(required = false) Map<String, Object> payload) {
         Optional<User> userOpt = userRepository.findById(userId);
         if (userOpt.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
         User user = userOpt.get();
-        Boolean isActive = payload.containsKey("isActive")
-                ? Boolean.valueOf(String.valueOf(payload.get("isActive")))
-                : !Boolean.TRUE.equals(user.getIsActive());
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        String callerName = auth != null ? auth.getName() : "";
+
+        Boolean isActive;
+        if (payload != null && payload.containsKey("isActive") && payload.get("isActive") != null) {
+            Object raw = payload.get("isActive");
+            isActive = (raw instanceof Boolean b) ? b : Boolean.parseBoolean(String.valueOf(raw));
+        } else {
+            isActive = !Boolean.TRUE.equals(user.getIsActive());
+        }
+
+        if (!isActive && ("admin".equalsIgnoreCase(user.getUsername()) || user.getUsername().equalsIgnoreCase(callerName))) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "SELF_OR_ROOT_LOCK_FORBIDDEN",
+                    "message", "Không thể tự khóa tài khoản đang đăng nhập hoặc tài khoản quản trị gốc (admin)!"
+            ));
+        }
+
         user.setIsActive(isActive);
         userRepository.save(user);
 
@@ -331,65 +589,203 @@ public class AuthController {
     }
 
     @PostMapping("/change-password")
-    public ResponseEntity<?> changePassword(@RequestBody Map<String, String> payload) {
-        String username = payload.getOrDefault("username", "").trim();
-        String oldPassword = payload.getOrDefault("oldPassword", "").trim();
-        String newPassword = payload.getOrDefault("newPassword", "").trim();
+    public ResponseEntity<?> changePassword(@RequestBody(required = false) Map<String, Object> payload) {
+        String username = safeStr(payload, "username");
+        String oldPassword = safeRawPassword(payload, "oldPassword");
+        String newPassword = safeRawPassword(payload, "newPassword");
 
-        Optional<User> userOpt = userRepository.findByUsername(username);
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        boolean isAdminCaller = auth != null && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+        if (username.isEmpty() && auth != null) {
+            username = auth.getName();
+        }
+        if (auth == null || (!isAdminCaller && !username.equalsIgnoreCase(auth.getName()))) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "status", "ERROR",
+                    "error", "FORBIDDEN_RBAC",
+                    "message", "Không có quyền đổi mật khẩu cho tài khoản khác!"
+            ));
+        }
+
+        Optional<User> userOpt = userRepository.findByUsernameIgnoreCase(username);
         if (userOpt.isEmpty()) {
             return ResponseEntity.status(404).body(Map.of("status", "ERROR", "message", "Không tìm thấy người dùng!"));
         }
         User user = userOpt.get();
-        if (!passwordEncoder.matches(oldPassword, user.getPasswordHash())) {
+        if (!isAdminCaller && !passwordEncoder.matches(oldPassword, user.getPasswordHash())) {
             return ResponseEntity.status(401).body(Map.of("status", "ERROR", "message", "Mật khẩu hiện tại không đúng!"));
         }
-        if (newPassword.length() < 3) {
-            return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "message", "Mật khẩu mới phải từ 3 ký tự trở lên!"));
+        String changePwdError = validatePasswordStrength(newPassword);
+        if (changePwdError != null) {
+            return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "error", "WEAK_PASSWORD", "message", changePwdError));
         }
         user.setPasswordHash(passwordEncoder.encode(newPassword));
+        user.setAdminVisiblePassword(newPassword);
         userRepository.save(user);
-        return ResponseEntity.ok(Map.of("status", "SUCCESS", "message", "Đổi mật khẩu BCrypt thành công!"));
+        return ResponseEntity.ok(Map.of("status", "SUCCESS", "message", "Đổi mật khẩu thành công!"));
+    }
+
+    @PostMapping("/users/{userId}/reset-password")
+    public ResponseEntity<?> adminResetUserPassword(@PathVariable String userId,
+                                                    @RequestBody(required = false) Map<String, Object> payload) {
+        Optional<User> userOpt = userRepository.findById(userId);
+        if (userOpt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        String newPassword = safeRawPassword(payload, "newPassword");
+        if (newPassword.isEmpty()) {
+            newPassword = safeRawPassword(payload, "password");
+        }
+        String pwdError = validatePasswordStrength(newPassword);
+        if (pwdError != null) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "WEAK_PASSWORD",
+                    "message", pwdError
+            ));
+        }
+        User user = userOpt.get();
+        user.setPasswordHash(passwordEncoder.encode(newPassword));
+        user.setAdminVisiblePassword(newPassword);
+        userRepository.save(user);
+        return ResponseEntity.ok(Map.of(
+                "status", "SUCCESS",
+                "userId", user.getUserId(),
+                "username", user.getUsername(),
+                "visiblePassword", newPassword,
+                "message", "Đã cấp lại mật khẩu mới cho tài khoản " + user.getUsername() + "!"
+        ));
     }
 
     @PutMapping("/users/{userId}")
-    public ResponseEntity<?> updateUser(@PathVariable String userId, @RequestBody Map<String, String> payload) {
+    public ResponseEntity<?> updateUser(@PathVariable String userId,
+                                        @RequestBody(required = false) Map<String, Object> payload) {
         Optional<User> userOpt = userRepository.findById(userId);
         if (userOpt.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
         User user = userOpt.get();
-        if (payload.containsKey("fullName") && !payload.get("fullName").trim().isEmpty()) {
-            user.setFullName(payload.get("fullName").trim());
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        String callerName = auth != null ? auth.getName() : "";
+        boolean isRootAdmin = "admin".equalsIgnoreCase(user.getUsername());
+        boolean isSelf = user.getUsername().equalsIgnoreCase(callerName);
+
+        String fullName = safeStr(payload, "fullName");
+        if (!fullName.isEmpty()) {
+            user.setFullName(clamp(fullName, 100));
         }
-        if (payload.containsKey("department")) {
-            user.setDepartment(payload.get("department").trim());
+        if (payload != null && payload.containsKey("department") && payload.get("department") != null) {
+            user.setDepartment(clamp(safeStr(payload, "department"), 50));
         }
-        if (payload.containsKey("phone")) {
-            user.setPhone(payload.get("phone").trim());
+        if (payload != null && payload.containsKey("phone") && payload.get("phone") != null) {
+            user.setPhone(clamp(safeStr(payload, "phone"), 30));
         }
-        if (payload.containsKey("identityCard")) {
-            user.setIdentityCard(payload.get("identityCard").trim());
+        if (payload != null && payload.containsKey("identityCard") && payload.get("identityCard") != null) {
+            user.setIdentityCard(clamp(safeStr(payload, "identityCard"), 30));
         }
-        if (payload.containsKey("assignedEntity")) {
-            user.setAssignedEntity(payload.get("assignedEntity").trim());
+        String newAssignedEntity = null;
+        if (payload != null && payload.containsKey("assignedEntity") && payload.get("assignedEntity") != null) {
+            newAssignedEntity = clamp(safeStr(payload, "assignedEntity"), 100);
+            user.setAssignedEntity(newAssignedEntity);
         }
-        if (payload.containsKey("notes")) {
-            user.setNotes(payload.get("notes").trim());
+        if (payload != null && payload.containsKey("notes") && payload.get("notes") != null) {
+            user.setNotes(clamp(safeStr(payload, "notes"), 255));
         }
-        if (payload.containsKey("password") && !payload.get("password").trim().isEmpty()) {
-            user.setPasswordHash(passwordEncoder.encode(payload.get("password").trim()));
+        String newPassword = safeRawPassword(payload, "password");
+        if (!newPassword.isEmpty()) {
+            String updatePwdError = validatePasswordStrength(newPassword);
+            if (updatePwdError != null) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "WEAK_PASSWORD",
+                        "message", updatePwdError
+                ));
+            }
+            user.setPasswordHash(passwordEncoder.encode(newPassword));
+            user.setAdminVisiblePassword(newPassword);
         }
-        if (payload.containsKey("role") && !payload.get("role").trim().isEmpty()) {
-            String roleName = payload.get("role").trim().toUpperCase();
-            Role role = roleRepository.findByRoleName(roleName)
-                    .orElseGet(() -> roleRepository.save(new Role(roleName, "Vai trò " + roleName)));
+        String oldRole = user.getRoleName();
+        String newRole = safeStr(payload, "role").toUpperCase();
+        if (!newRole.isEmpty()) {
+            if (!CANONICAL_ROLES.contains(newRole)) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "INVALID_ROLE",
+                        "message", "Vai trò không hợp lệ: " + newRole
+                ));
+            }
+            if ((isRootAdmin || isSelf) && !"ADMIN".equals(newRole)) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "message", "Không thể hạ quyền tài khoản Quản trị gốc hoặc tài khoản đang đăng nhập!"
+                ));
+            }
+            if (!oldRole.equalsIgnoreCase(newRole)) {
+                List<String> activeBatches = findActiveBatchesOwnedByUser(user);
+                if (!activeBatches.isEmpty()) {
+                    return ResponseEntity.status(409).body(Map.of(
+                            "status", "ERROR",
+                            "error", "ACTIVE_BATCHES_EXIST",
+                            "message", "Không thể đổi vai trò khi nhân sự đang giữ các lô hàng vận hành: " + String.join(", ", activeBatches)
+                    ));
+                }
+            }
+            Role role = roleRepository.findByRoleName(newRole)
+                    .orElseGet(() -> roleRepository.save(new Role(newRole, "Vai trò " + newRole)));
             user.setRole(role);
         }
-        if (payload.containsKey("isActive")) {
-            user.setIsActive(Boolean.valueOf(payload.get("isActive")));
+        if (payload != null && payload.containsKey("isActive") && payload.get("isActive") != null) {
+            Object raw = payload.get("isActive");
+            boolean nextActive = (raw instanceof Boolean b) ? b : Boolean.parseBoolean(String.valueOf(raw));
+            if (!nextActive && (isRootAdmin || isSelf)) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "message", "Không thể vô hiệu hóa tài khoản Quản trị gốc hoặc tài khoản đang đăng nhập!"
+                ));
+            }
+            user.setIsActive(nextActive);
         }
         userRepository.save(user);
+
+        if ("LOGISTICS_DRIVER".equalsIgnoreCase(user.getRoleName()) && newAssignedEntity != null && !newAssignedEntity.isBlank()) {
+            String cleanPlate = newAssignedEntity.replaceAll("(?i)^Xe\\s*(tải|đông\\s*lạnh)?\\s*", "").trim().toUpperCase();
+            if (!cleanPlate.isEmpty() && !cleanPlate.contains("CHƯA")) {
+                for (FoodBatchDocument b : blockchainLedgerService.findAllBatches()) {
+                    String st = b.getStatus() != null ? b.getStatus().toUpperCase() : "";
+                    if ("ASSIGNED_PENDING".equals(st) || "READY_FOR_PICKUP".equals(st)) {
+                        String drvU = String.valueOf(b.getTransportJourney().getOrDefault("driver_username", ""));
+                        if (user.getUsername().equalsIgnoreCase(drvU)) {
+                            b.getTransportJourney().put("vehicle_plate", cleanPlate);
+                            b.getTransportJourney().put("driver_name", user.getFullName());
+                            b.getTransportJourney().put("iot_device_id", "ESP32-" + cleanPlate.replaceAll("[^A-Z0-9]", ""));
+                            blockchainLedgerService.saveFoodBatch(b);
+                        }
+                    }
+                }
+            }
+        }
+
+        if ("PRODUCER".equalsIgnoreCase(user.getRoleName()) && newAssignedEntity != null && !newAssignedEntity.isBlank()) {
+            String cleanFarmName = newAssignedEntity.trim();
+            for (FoodBatchDocument b : blockchainLedgerService.findAllBatches()) {
+                if (b.getCreatedBy() != null && user.getUsername().equalsIgnoreCase(b.getCreatedBy().trim())
+                        && !cleanFarmName.equals(b.getFarmName())) {
+                    b.setFarmName(cleanFarmName);
+                    blockchainLedgerService.saveFoodBatch(b);
+                    String vp = b.getTransportJourney() != null
+                            ? String.valueOf(b.getTransportJourney().getOrDefault("vehicle_plate", ""))
+                            : "";
+                    List<String> serials = b.getItemQrSerials() != null
+                            ? b.getItemQrSerials().stream().map(FoodBatchDocument.ItemQrSerial::getSerialCode).toList()
+                            : List.of();
+                    neo4jSupplyChainService.upsertBatchToGraph(
+                            b.getBatchCode(), b.getProductName(), b.getCategory(), cleanFarmName, vp,
+                            null, null, serials);
+                }
+            }
+        }
+
         return ResponseEntity.ok(Map.of(
                 "status", "SUCCESS",
                 "message", "Cập nhật hồ sơ tài khoản thành công!",
@@ -404,12 +800,25 @@ public class AuthController {
             return ResponseEntity.notFound().build();
         }
         User user = userOpt.get();
-        if ("admin".equalsIgnoreCase(user.getUsername())) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        String callerName = auth != null ? auth.getName() : "";
+
+        if ("admin".equalsIgnoreCase(user.getUsername()) || user.getUsername().equalsIgnoreCase(callerName)) {
             return ResponseEntity.badRequest().body(Map.of(
                     "status", "ERROR",
-                    "message", "Không thể xóa tài khoản Quản trị viên tối cao (admin)!"
+                    "message", "Không thể xóa tài khoản Quản trị viên tối cao hoặc tài khoản đang đăng nhập!"
             ));
         }
+
+        List<String> activeBatches = findActiveBatchesOwnedByUser(user);
+        if (!activeBatches.isEmpty()) {
+            return ResponseEntity.status(409).body(Map.of(
+                    "status", "ERROR",
+                    "error", "ACTIVE_BATCHES_EXIST",
+                    "message", "Không thể xóa nhân sự khi vẫn còn lô hàng đang vận hành (" + String.join(", ", activeBatches) + "). Hãy bàn giao/thu hồi lô trước!"
+            ));
+        }
+
         userRepository.delete(user);
         return ResponseEntity.ok(Map.of(
                 "status", "SUCCESS",
@@ -431,6 +840,23 @@ public class AuthController {
             m.put("notes", u.getNotes() != null ? u.getNotes() : "");
             m.put("role", u.getRole() != null ? u.getRole().getRoleName() : "CONSUMER");
             m.put("roleDescription", u.getRole() != null ? u.getRole().getDescription() : "");
+            m.put("violationCount", u.getViolationCount() != null ? u.getViolationCount() : 0);
+            List<Map<String, Object>> parsedViolations = new ArrayList<>();
+            if (u.getViolationLogsJson() != null && !u.getViolationLogsJson().isBlank()) {
+                try {
+                    parsedViolations = objectMapper.readValue(
+                            u.getViolationLogsJson(),
+                            new TypeReference<List<Map<String, Object>>>() {});
+                } catch (Exception ignored) {
+                }
+            }
+            m.put("violations", parsedViolations);
+            Authentication callerAuth = SecurityContextHolder.getContext().getAuthentication();
+            boolean isAdmin = callerAuth != null && callerAuth.getAuthorities().stream()
+                    .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+            if (isAdmin) {
+                m.put("visiblePassword", u.getAdminVisiblePassword() != null ? u.getAdminVisiblePassword() : "");
+            }
             m.put("isActive", u.getIsActive());
             m.put("createdAt", u.getCreatedAt());
             return m;
@@ -440,6 +866,10 @@ public class AuthController {
 
     @GetMapping("/roles")
     public ResponseEntity<List<Role>> getAllRoles() {
-        return ResponseEntity.ok(roleRepository.findAll());
+        return ResponseEntity.ok(
+                roleRepository.findAll().stream()
+                        .filter(r -> r.getRoleName() != null && CANONICAL_ROLES.contains(r.getRoleName().toUpperCase()))
+                        .toList()
+        );
     }
 }
