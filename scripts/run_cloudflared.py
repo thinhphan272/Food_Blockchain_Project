@@ -6,13 +6,41 @@ import sys
 import time
 import socket
 
-CLOUDFLARED_PATH = r"d:\File_K7\INTERNET OF THINGS\Food_Blockchain_Project\tools\cloudflared.exe"
-TARGET_PORT = 5173
-PUBLIC_JSON_PATH = r"d:\File_K7\INTERNET OF THINGS\Food_Blockchain_Project\frontend\public\active_tunnel.json"
-DIST_JSON_PATH = r"d:\File_K7\INTERNET OF THINGS\Food_Blockchain_Project\frontend\dist\active_tunnel.json"
+import signal
 
-BATCHES_PAGE = r"d:\File_K7\INTERNET OF THINGS\Food_Blockchain_Project\frontend\src\pages\BatchesPage.jsx"
-CONSUMER_PAGE = r"d:\File_K7\INTERNET OF THINGS\Food_Blockchain_Project\frontend\src\pages\ConsumerPortalPage.jsx"
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CLOUDFLARED_PATH = os.path.join(BASE_DIR, "tools", "cloudflared.exe")
+TARGET_PORT = int(os.environ.get("SMARTCHAIN_WEB_PORT", "5173"))
+PUBLIC_JSON_PATH = os.path.join(BASE_DIR, "frontend", "public", "active_tunnel.json")
+DIST_JSON_PATH = os.path.join(BASE_DIR, "frontend", "dist", "active_tunnel.json")
+current_proc = None
+should_stop = False
+
+def clear_tunnel_info():
+    data = {
+        "tunnelUrl": "",
+        "localWifiUrl": f"http://{get_real_local_wifi_ip()}:{TARGET_PORT}",
+        "active": False,
+        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    }
+    for path in [PUBLIC_JSON_PATH, DIST_JSON_PATH]:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+def handle_shutdown(signum, frame):
+    global should_stop
+    should_stop = True
+    clear_tunnel_info()
+    if current_proc:
+        try:
+            current_proc.terminate()
+        except Exception:
+            pass
+    sys.exit(0)
 
 def get_real_local_wifi_ip():
     try:
@@ -40,35 +68,15 @@ def save_tunnel_info(tunnel_url, local_wifi_url):
         except Exception as e:
             print(f"[TUNNEL WARN] Could not write to {path}: {e}")
 
-    # Đồng bộ DEFAULT_PUBLIC_TUNNEL_URL và CURRENT_WIFI_LAN_IP trong mã nguồn frontend
-    local_ip = get_real_local_wifi_ip()
-    for src_file in [BATCHES_PAGE, CONSUMER_PAGE]:
-        try:
-            if os.path.exists(src_file):
-                with open(src_file, "r", encoding="utf-8") as f:
-                    content = f.read()
-                
-                updated = re.sub(
-                    r"const DEFAULT_PUBLIC_TUNNEL_URL = '[^']+';",
-                    f"const DEFAULT_PUBLIC_TUNNEL_URL = '{tunnel_url}';",
-                    content
-                )
-                updated = re.sub(
-                    r"const CURRENT_WIFI_LAN_IP = '[^']+';",
-                    f"const CURRENT_WIFI_LAN_IP = '{local_ip}';",
-                    updated
-                )
-                if updated != content:
-                    with open(src_file, "w", encoding="utf-8") as f:
-                        f.write(updated)
-                    print(f"[TUNNEL] Synced tunnel and Wi-Fi IP ({local_ip}) in {os.path.basename(src_file)}")
-        except Exception as e:
-            print(f"[TUNNEL WARN] Could not update {src_file}: {e}")
-
 def run_tunnel():
+    global current_proc, should_stop
     if not os.path.exists(CLOUDFLARED_PATH):
         print(f"[TUNNEL ERROR] cloudflared.exe not found at {CLOUDFLARED_PATH}")
         sys.exit(1)
+
+    signal.signal(signal.SIGINT, handle_shutdown)
+    signal.signal(signal.SIGTERM, handle_shutdown)
+    clear_tunnel_info()
 
     local_ip = get_real_local_wifi_ip()
     local_wifi_url = f"http://{local_ip}:{TARGET_PORT}"
@@ -81,7 +89,9 @@ def run_tunnel():
 
     url_regex = re.compile(r"https://[a-zA-Z0-9\-]+\.trycloudflare\.com")
 
-    while True:
+    while not should_stop:
+        local_ip = get_real_local_wifi_ip()
+        local_wifi_url = f"http://{local_ip}:{TARGET_PORT}"
         cmd = [CLOUDFLARED_PATH, "tunnel", "--url", f"http://localhost:{TARGET_PORT}"]
         print(f"\n[TUNNEL LAUNCH] Starting cloudflared tunnel to http://localhost:{TARGET_PORT}...")
         
@@ -94,6 +104,7 @@ def run_tunnel():
             encoding="utf-8",
             errors="replace"
         )
+        current_proc = proc
 
         live_url = None
 
