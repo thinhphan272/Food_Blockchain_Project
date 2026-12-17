@@ -5,6 +5,8 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
+#include <time.h>
 
 #define PIN_DHT        15
 #define PIN_POT_GAS    34
@@ -24,58 +26,131 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
 
-const char* ssid = "Wokwi-GUEST";
-const char* password = "";
-// Địa chỉ MQTT Broker:
-// - Mặc định dùng Public HiveMQ Broker để Wokwi kết nối trực tiếp qua Internet
-// - Fallback khi có Mosquitto local: có thể đổi thành "10.0.0.1"
-const char* mqtt_server = "broker.hivemq.com";
-const int mqtt_port = 1883;
+#ifndef WIFI_SSID
+#define WIFI_SSID "Wokwi-GUEST"
+#endif
+#ifndef WIFI_PASS
+#define WIFI_PASS ""
+#endif
+#ifndef MQTT_HOST
+#define MQTT_HOST "broker.hivemq.com"
+#endif
+#ifndef MQTT_PORT
+#define MQTT_PORT 1883
+#endif
+#ifndef DEVICE_ID
+#define DEVICE_ID "ESP32-MULTI-01"
+#endif
 
-// Cấu trúc Profile bảo quản động
+const char* ssid = WIFI_SSID;
+const char* password = WIFI_PASS;
+const char* mqtt_server = MQTT_HOST;
+const int mqtt_port = MQTT_PORT;
+const char* deviceId = DEVICE_ID;
+
 struct StorageProfile {
   char category[20];
   char productName[30];
   float minTemp;
   float maxTemp;
+  float minHum;
   float maxHum;
   float maxGas;
-  char gasType[15]; // "NH3", "TMA", "C2H4", "NONE"
+  char gasType[15];
+  float targetWeightKg;
+  bool configured;
 };
 
-// Khởi tạo mặc định: Chế độ chờ STANDBY - Chưa gán lô hàng nào
 StorageProfile currentProfile = {
   "STANDBY",
   "Cho khoi hanh",
-  0.0, 0.0, 0.0, 0.0, "NONE"
+  0.0, 0.0, 0.0, 0.0, 0.0, "NONE", 0.0, false
 };
 
 bool isTripActive = false;
+bool isPreCoolLoading = false;
+bool webDoorOpen = false;
+float dhtCalibRefTemp = 9.5f;
+float dhtCalibRefHum = 90.0f;
+float potCalibRefGas = 0.0f;
+bool sensorCalibAnchored = false;
+float dhtUserTargetTemp = 0.0f;
+float dhtUserTargetHum = 0.0f;
+float potUserTargetGas = 0.0f;
+bool userDhtTempOverride = false;
+bool userDhtHumOverride = false;
+bool userPotGasOverride = false;
+float coolingOffsetTemp = 0.0f;
+float coolingOffsetGas = 0.0f;
+float chamberTempOffset = 0.0f;
 String batchCode = "STANDBY";
 String topicTelemetry = "smartchain/telemetry/STANDBY";
-const char* topicCmd = "smartchain/device/ESP32-MULTI-01/cmd";
-const char* topicConfig = "smartchain/device/ESP32-MULTI-01/config";
+String topicCmd = String("smartchain/device/") + DEVICE_ID + "/cmd";
+String topicConfig = String("smartchain/device/") + DEVICE_ID + "/config";
 
 unsigned long lastSend = 0;
 const long sendInterval = 2500;
 
-// -------------------------------------------------------------
-// BỘ ĐỆM NỘI BỘ STORE-AND-FORWARD KHI MẤT KẾT NỐI INTERNET/4G
-// -------------------------------------------------------------
 struct OfflineTelemetryRecord {
-  char json[380];
-  unsigned long recordedAtMillis;
+  char batchCode[48];
+  char json[320];
+  time_t recordedAtEpoch;
 };
 
-#define MAX_OFFLINE_BUFFER 40
+#define MAX_OFFLINE_BUFFER 24
 OfflineTelemetryRecord offlineBuffer[MAX_OFFLINE_BUFFER];
 int offlineBufferCount = 0;
 bool isSimulatedNetworkDrop = false;
+volatile bool pendingOfflineFlush = false;
+bool manualRelayOverride = false;
+bool buzzerActive = false;
+Preferences nvsPrefs;
+
+void saveOfflineBufferToNvs() {
+  if (!nvsPrefs.begin("sc_buf", false)) return;
+  nvsPrefs.putInt("cnt", offlineBufferCount);
+  if (offlineBufferCount > 0) {
+    nvsPrefs.putBytes("recs", offlineBuffer, sizeof(OfflineTelemetryRecord) * offlineBufferCount);
+  }
+  nvsPrefs.end();
+}
+
+void loadOfflineBufferFromNvs() {
+  if (!nvsPrefs.begin("sc_buf", true)) return;
+  int cnt = nvsPrefs.getInt("cnt", 0);
+  if (cnt > 0 && cnt <= MAX_OFFLINE_BUFFER) {
+    size_t readLen = nvsPrefs.getBytes("recs", offlineBuffer, sizeof(OfflineTelemetryRecord) * cnt);
+    if (readLen == sizeof(OfflineTelemetryRecord) * cnt) {
+      offlineBufferCount = cnt;
+    } else {
+      offlineBufferCount = 0;
+    }
+  }
+  nvsPrefs.end();
+}
+
+void clearOfflineBufferNvs() {
+  offlineBufferCount = 0;
+  nvsPrefs.begin("sc_buf", false);
+  nvsPrefs.putInt("cnt", 0);
+  nvsPrefs.end();
+}
+
+String formatIsoTimestamp(time_t t) {
+  if (t > 1700000000) {
+    struct tm tmInfo;
+    gmtime_r(&t, &tmInfo);
+    char tsBuf[32];
+    strftime(tsBuf, sizeof(tsBuf), "%Y-%m-%dT%H:%M:%SZ", &tmInfo);
+    return String(tsBuf);
+  }
+  return "";
+}
 
 void flushOfflineBuffer() {
   if (offlineBufferCount == 0) return;
   Serial.printf("[OFFLINE FLUSH] Bat dau truyen %d ban ghi luu tam len HiveMQ & Blockchain...\n", offlineBufferCount);
-  
+
   display.clearDisplay();
   display.fillRect(0, 0, 128, 12, SSD1306_WHITE);
   display.setTextColor(SSD1306_BLACK, SSD1306_WHITE);
@@ -90,120 +165,182 @@ void flushOfflineBuffer() {
   display.display();
 
   for (int i = 0; i < offlineBufferCount; i++) {
-    Serial.println("[Offline Backfill] " + String(offlineBuffer[i].json));
+    String recBatch = String(offlineBuffer[i].batchCode);
+    if (recBatch.length() == 0) recBatch = batchCode;
+    String recTopic = "smartchain/telemetry/" + recBatch;
     if (mqttClient.connected()) {
-      mqttClient.publish(topicTelemetry.c_str(), offlineBuffer[i].json);
+      mqttClient.publish(recTopic.c_str(), offlineBuffer[i].json);
+      Serial.println("[Offline Backfill Direct] " + String(offlineBuffer[i].json));
+    } else {
+      Serial.println("[Offline Backfill] " + String(offlineBuffer[i].json));
     }
     delay(80);
   }
   Serial.printf("[OFFLINE FLUSH HOAN TAT] Da dong bo thanh cong %d ban ghi! Khong bi mat du lieu.\n", offlineBufferCount);
-  offlineBufferCount = 0;
+  clearOfflineBufferNvs();
 }
 
 void applyNewProfile(const char* cat) {
-  if (strcmp(cat, "CHILLED_MEAT") == 0) {
-    strcpy(currentProfile.category, "CHILLED_MEAT");
-    strcpy(currentProfile.productName, "Thit Mat VietGAP");
-    currentProfile.minTemp = 0.0; currentProfile.maxTemp = 4.0;
-    currentProfile.maxHum = 85.0; currentProfile.maxGas = 20.0;
-    strcpy(currentProfile.gasType, "NH3");
-  } else if (strcmp(cat, "FRESH_SEAFOOD") == 0) {
-    strcpy(currentProfile.category, "FRESH_SEAFOOD");
-    strcpy(currentProfile.productName, "Hai San Tuoi Song");
-    currentProfile.minTemp = 0.0; currentProfile.maxTemp = 2.0;
-    currentProfile.maxHum = 95.0; currentProfile.maxGas = 15.0;
-    strcpy(currentProfile.gasType, "TMA");
-  } else if (strcmp(cat, "DAIRY") == 0) {
-    strcpy(currentProfile.category, "DAIRY");
-    strcpy(currentProfile.productName, "Sua Tuoi Thanh Trung");
-    currentProfile.minTemp = 2.0; currentProfile.maxTemp = 6.0;
-    currentProfile.maxHum = 85.0; currentProfile.maxGas = 18.0;
-    strcpy(currentProfile.gasType, "Lactic");
-  } else if (strcmp(cat, "DEEP_FROZEN") == 0) {
-    strcpy(currentProfile.category, "DEEP_FROZEN");
-    strcpy(currentProfile.productName, "Dong Lanh Sau IQF");
-    currentProfile.minTemp = -30.0; currentProfile.maxTemp = -18.0;
-    currentProfile.maxHum = 80.0; currentProfile.maxGas = 0.0;
-    strcpy(currentProfile.gasType, "NONE");
-  } else if (strcmp(cat, "DELI_HOT") == 0) {
-    strcpy(currentProfile.category, "DELI_HOT");
-    strcpy(currentProfile.productName, "Thuc Pham Chin Nong");
-    currentProfile.minTemp = 60.0; currentProfile.maxTemp = 85.0;
-    currentProfile.maxHum = 75.0; currentProfile.maxGas = 0.0;
-    strcpy(currentProfile.gasType, "NONE");
-  } else if (strcmp(cat, "VEG_FRUIT") == 0) {
-    strcpy(currentProfile.category, "VEG_FRUIT");
-    strcpy(currentProfile.productName, "Rau Cu Qua Da Lat");
-    currentProfile.minTemp = 8.0; currentProfile.maxTemp = 12.0;
-    currentProfile.maxHum = 95.0; currentProfile.maxGas = 30.0;
-    strcpy(currentProfile.gasType, "C2H4");
-  } else {
+  if (!cat || strcmp(cat, "STANDBY") == 0) {
+    manualRelayOverride = false;
     strcpy(currentProfile.category, "STANDBY");
     strcpy(currentProfile.productName, "Cho khoi hanh");
     currentProfile.minTemp = 0.0; currentProfile.maxTemp = 0.0;
-    currentProfile.maxHum = 0.0; currentProfile.maxGas = 0.0;
+    currentProfile.minHum = 0.0; currentProfile.maxHum = 0.0; currentProfile.maxGas = 0.0;
     strcpy(currentProfile.gasType, "NONE");
+    currentProfile.targetWeightKg = 0.0;
+    currentProfile.configured = false;
+  } else {
+    strncpy(currentProfile.category, cat, sizeof(currentProfile.category) - 1);
+    currentProfile.category[sizeof(currentProfile.category) - 1] = '\0';
   }
   topicTelemetry = "smartchain/telemetry/" + batchCode;
-  Serial.printf("[PROFILE UPDATED] Category: %s | Temp: %.1f -> %.1f C\n",
-                currentProfile.category, currentProfile.minTemp, currentProfile.maxTemp);
+  Serial.printf("[PROFILE CATEGORY] Category=%s (nguong duoc cap qua OTA MySQL)\n", currentProfile.category);
 }
 
 void updateProfileFromJson(JsonDocument& doc) {
   const char* cmd = doc["command"] | doc["action"] | "";
   if (strcmp(cmd, "END_TRIP") == 0 || strcmp(cmd, "RESET_PROFILE") == 0 || strcmp(cmd, "STANDBY") == 0) {
     isTripActive = false;
+    isPreCoolLoading = false;
+    webDoorOpen = false;
+    sensorCalibAnchored = false;
+    userDhtTempOverride = false;
+    userDhtHumOverride = false;
+    userPotGasOverride = false;
+    coolingOffsetTemp = 0.0f;
+    coolingOffsetGas = 0.0f;
+    chamberTempOffset = 0.0f;
+    manualRelayOverride = false;
+    isSimulatedNetworkDrop = false;
+    pendingOfflineFlush = false;
+    buzzerActive = false;
     batchCode = "STANDBY";
     applyNewProfile("STANDBY");
     digitalWrite(PIN_RELAY, LOW);
     digitalWrite(PIN_LED_RED, LOW);
-    noTone(PIN_BUZZER);
+    if (buzzerActive) {
+      noTone(PIN_BUZZER);
+    }
     topicTelemetry = "smartchain/telemetry/STANDBY";
     Serial.println("[SYSTEM] Chuyen xe da ket thuc / STANDBY. Thiet bi ve trang thai cho khoi hanh tu Web!");
     return;
   }
 
+  if (strcmp(cmd, "DOOR_OPEN") == 0) {
+    webDoorOpen = true;
+    if (doc.containsKey("loading_phase")) {
+      isPreCoolLoading = doc["loading_phase"].as<bool>();
+    }
+    Serial.println("[DOOR] Nhan lenh MO CUA thung xe tu he thong.");
+    if (batchCode == "STANDBY" && !doc.containsKey("batch_code") && !doc.containsKey("batchCode")) {
+      return;
+    }
+  } else if (strcmp(cmd, "DOOR_CLOSE") == 0) {
+    webDoorOpen = false;
+    isPreCoolLoading = false;
+    Serial.println("[DOOR] Nhan lenh DONG CUA thung xe tu he thong.");
+    if (batchCode == "STANDBY" && !doc.containsKey("batch_code") && !doc.containsKey("batchCode")) {
+      return;
+    }
+  }
+
   if (doc.containsKey("category")) {
-    applyNewProfile(doc["category"]);
+    const char* catVal = doc["category"] | "STANDBY";
+    applyNewProfile(catVal);
   } else if (doc.containsKey("category_code")) {
-    applyNewProfile(doc["category_code"]);
+    const char* catVal = doc["category_code"] | "STANDBY";
+    applyNewProfile(catVal);
   }
   if (doc.containsKey("product_name")) {
-    strncpy(currentProfile.productName, doc["product_name"], sizeof(currentProfile.productName) - 1);
-    currentProfile.productName[sizeof(currentProfile.productName) - 1] = '\0';
+    const char* prodVal = doc["product_name"] | "";
+    if (strlen(prodVal) > 0) {
+      strncpy(currentProfile.productName, prodVal, sizeof(currentProfile.productName) - 1);
+      currentProfile.productName[sizeof(currentProfile.productName) - 1] = '\0';
+    }
   }
-  if (doc.containsKey("minTemp")) currentProfile.minTemp = doc["minTemp"].as<float>();
-  else if (doc.containsKey("min_temp")) currentProfile.minTemp = doc["min_temp"].as<float>();
+  if (doc.containsKey("minTemp")) { currentProfile.minTemp = doc["minTemp"].as<float>(); currentProfile.configured = true; }
+  else if (doc.containsKey("min_temp")) { currentProfile.minTemp = doc["min_temp"].as<float>(); currentProfile.configured = true; }
 
-  if (doc.containsKey("maxTemp")) currentProfile.maxTemp = doc["maxTemp"].as<float>();
-  else if (doc.containsKey("max_temp")) currentProfile.maxTemp = doc["max_temp"].as<float>();
+  if (doc.containsKey("maxTemp")) { currentProfile.maxTemp = doc["maxTemp"].as<float>(); currentProfile.configured = true; }
+  else if (doc.containsKey("max_temp")) { currentProfile.maxTemp = doc["max_temp"].as<float>(); currentProfile.configured = true; }
+
+  if (doc.containsKey("minHumidity")) currentProfile.minHum = doc["minHumidity"].as<float>();
+  else if (doc.containsKey("min_humidity")) currentProfile.minHum = doc["min_humidity"].as<float>();
+
+  if (doc.containsKey("maxHumidity")) currentProfile.maxHum = doc["maxHumidity"].as<float>();
+  else if (doc.containsKey("max_humidity")) currentProfile.maxHum = doc["max_humidity"].as<float>();
 
   if (doc.containsKey("maxGas")) currentProfile.maxGas = doc["maxGas"].as<float>();
   else if (doc.containsKey("max_gas")) currentProfile.maxGas = doc["max_gas"].as<float>();
 
-  if (doc.containsKey("gasType")) strncpy(currentProfile.gasType, doc["gasType"], sizeof(currentProfile.gasType) - 1);
-  else if (doc.containsKey("gas_type")) strncpy(currentProfile.gasType, doc["gas_type"], sizeof(currentProfile.gasType) - 1);
+  if (doc.containsKey("gasType")) {
+    strncpy(currentProfile.gasType, doc["gasType"] | "NONE", sizeof(currentProfile.gasType) - 1);
+    currentProfile.gasType[sizeof(currentProfile.gasType) - 1] = '\0';
+  } else if (doc.containsKey("gas_type")) {
+    strncpy(currentProfile.gasType, doc["gas_type"] | "NONE", sizeof(currentProfile.gasType) - 1);
+    currentProfile.gasType[sizeof(currentProfile.gasType) - 1] = '\0';
+  }
 
-  if (doc.containsKey("batch_code")) {
+  if (doc.containsKey("weight_kg")) currentProfile.targetWeightKg = doc["weight_kg"].as<float>();
+  else if (doc.containsKey("total_weight_kg")) currentProfile.targetWeightKg = doc["total_weight_kg"].as<float>();
+  else if (doc.containsKey("weightKg")) currentProfile.targetWeightKg = doc["weightKg"].as<float>();
+
+  String prevBatch = batchCode;
+  if (doc.containsKey("batch_code") && !doc["batch_code"].isNull()) {
     batchCode = doc["batch_code"].as<String>();
-  } else if (doc.containsKey("batchCode")) {
+  } else if (doc.containsKey("batchCode") && !doc["batchCode"].isNull()) {
     batchCode = doc["batchCode"].as<String>();
-  } else if (doc.containsKey("batch")) {
+  } else if (doc.containsKey("batch") && !doc["batch"].isNull()) {
     batchCode = doc["batch"].as<String>();
   }
 
+  if (doc.containsKey("door_open")) {
+    webDoorOpen = doc["door_open"].as<bool>();
+  }
+  const char* phaseVal = doc["phase"] | "";
+  if (strcmp(phaseVal, "DOOR_LOADING") == 0) {
+    isPreCoolLoading = true;
+    webDoorOpen = true;
+  } else if (strcmp(phaseVal, "PRE_COOL") == 0 || strcmp(phaseVal, "IN_TRANSIT") == 0) {
+    isPreCoolLoading = false;
+    if (!doc.containsKey("door_open")) {
+      webDoorOpen = false;
+    }
+  }
+
   if (batchCode != "STANDBY" && batchCode.length() > 0) {
+    bool isNewBatch = (prevBatch != batchCode) || !sensorCalibAnchored;
+    if (isNewBatch) {
+      float curRawT = dht.readTemperature();
+      float curRawH = dht.readHumidity();
+      int curRawG = analogRead(PIN_POT_GAS);
+      if (!isnan(curRawT)) dhtCalibRefTemp = curRawT;
+      if (!isnan(curRawH)) dhtCalibRefHum = curRawH;
+      potCalibRefGas = (curRawG / 4095.0f) * 100.0f;
+      userDhtTempOverride = false;
+      userDhtHumOverride = false;
+      userPotGasOverride = false;
+      coolingOffsetTemp = 0.0f;
+      coolingOffsetGas = 0.0f;
+      chamberTempOffset = 0.0f;
+      if (prevBatch != batchCode && prevBatch != "STANDBY") {
+        manualRelayOverride = false;
+      }
+      sensorCalibAnchored = true;
+    }
     isTripActive = true;
     topicTelemetry = "smartchain/telemetry/" + batchCode;
-    Serial.printf("[OLED] Da nhan lenh KHOI HANH Lo hang: %s (%s | %.1f - %.1f C | Khi: %s)\n", 
-                  batchCode.c_str(), currentProfile.productName, currentProfile.minTemp, currentProfile.maxTemp, currentProfile.gasType);
+    Serial.printf("[OLED] Da nhan lenh KHOI HANH Lo hang: %s (%s | %.1f - %.1f C | Khi: %s | Phase: %s)\n",
+                  batchCode.c_str(), currentProfile.productName, currentProfile.minTemp, currentProfile.maxTemp, currentProfile.gasType,
+                  isPreCoolLoading ? "LOADING" : "ACTIVE");
   }
 }
 
 void callback(char* topic, byte* payload, unsigned int length) {
   String message = "";
   message.reserve(length + 1);
-  for (int i = 0; i < length; i++) message += (char)payload[i];
+  for (unsigned int i = 0; i < length; i++) message += (char)payload[i];
   Serial.println("[MQTT Inbound] " + String(topic) + ": " + message);
 
   StaticJsonDocument<1024> doc;
@@ -213,32 +350,27 @@ void callback(char* topic, byte* payload, unsigned int length) {
     return;
   }
 
-  // 1. Cấu hình Profile OTA từ xa theo đơn hàng (Dynamic Rule Engine)
-  const char* act = "";
-  if (doc.containsKey("action")) {
-    act = doc["action"].as<const char*>();
-  } else if (doc.containsKey("command")) {
-    act = doc["command"].as<const char*>();
-  }
+  const char* act = doc["action"] | doc["command"] | "";
 
   if (strcmp(act, "END_TRIP") == 0 || strcmp(act, "RESET_PROFILE") == 0 || strcmp(act, "STANDBY") == 0) {
     updateProfileFromJson(doc);
     return;
   }
 
-  bool isConfigTopic = (strcmp(topic, topicConfig) == 0);
+  bool isConfigTopic = (strcmp(topic, topicConfig.c_str()) == 0) || (strstr(topic, "/config") != nullptr);
   bool isSetProfileCmd = (strcmp(act, "SET_PROFILE") == 0);
-  bool hasBatchInfo = doc.containsKey("batch_code") || doc.containsKey("batch");
+  bool hasBatchInfo = doc.containsKey("batch_code") || doc.containsKey("batchCode") || doc.containsKey("batch");
 
   if (isConfigTopic || isSetProfileCmd || hasBatchInfo) {
     updateProfileFromJson(doc);
   }
 
-  // 2. Lệnh chấp hành cưỡng bức rơ-le
   if (strcmp(act, "RELAY_ON") == 0 || strcmp(act, "COOLING_ON") == 0) {
+    manualRelayOverride = true;
     digitalWrite(PIN_RELAY, HIGH);
     Serial.println("[ACTUATION] RELAY KICH HOAT (LAM MAT / XA ETHYLENE)!");
   } else if (strcmp(act, "RELAY_OFF") == 0 || strcmp(act, "COOLING_OFF") == 0) {
+    manualRelayOverride = false;
     digitalWrite(PIN_RELAY, LOW);
     Serial.println("[ACTUATION] RELAY DA TAT.");
   } else if (strcmp(act, "SIMULATE_OFFLINE") == 0 || strcmp(act, "NETWORK_DROP") == 0) {
@@ -246,8 +378,8 @@ void callback(char* topic, byte* payload, unsigned int length) {
     Serial.println("[OFFLINE MODE] KICH HOAT MAT MANG 4G! Bat dau luu ban ghi vao bo dem Flash cuc bo.");
   } else if (strcmp(act, "SIMULATE_ONLINE") == 0 || strcmp(act, "NETWORK_RESTORE") == 0) {
     isSimulatedNetworkDrop = false;
-    Serial.println("[ONLINE RESTORED] DA KHOI PHUC MANG 4G! Tien hanh dong bo du lieu dem len Blockchain...");
-    flushOfflineBuffer();
+    pendingOfflineFlush = true;
+    Serial.println("[ONLINE RESTORED] DA KHOI PHUC MANG 4G! Xep hang dong bo du lieu dem trong loop...");
   }
 }
 
@@ -257,7 +389,7 @@ void tryReconnectMQTT() {
   if (mqttClient.connected()) return;
 
   unsigned long now = millis();
-  if (now - lastMqttRetry < 5000) return; // Thử lại sau mỗi 5s, không khóa CPU
+  if (now - lastMqttRetry < 5000) return;
   lastMqttRetry = now;
 
   Serial.print("Ket noi MQTT (");
@@ -267,8 +399,10 @@ void tryReconnectMQTT() {
   String clientId = "ESP32-Supermarket-" + String((uint32_t)ESP.getEfuseMac(), HEX) + "-" + String(random(1000, 9999));
   if (mqttClient.connect(clientId.c_str())) {
     Serial.println(" OK!");
-    mqttClient.subscribe(topicCmd);
-    mqttClient.subscribe(topicConfig);
+    mqttClient.subscribe(topicCmd.c_str());
+    mqttClient.subscribe(topicConfig.c_str());
+    mqttClient.subscribe("smartchain/device/+/cmd");
+    mqttClient.subscribe("smartchain/device/+/config");
     digitalWrite(PIN_LED_GREEN, HIGH);
   } else {
     Serial.printf(" That bai (rc=%d)\n", mqttClient.state());
@@ -278,6 +412,7 @@ void tryReconnectMQTT() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.setTimeout(50);
   pinMode(PIN_SW_DOOR, INPUT_PULLUP);
   pinMode(PIN_LED_RED, OUTPUT);
   pinMode(PIN_LED_GREEN, OUTPUT);
@@ -290,7 +425,6 @@ void setup() {
 
   dht.begin();
 
-  // Khởi động OLED ngay lập tức (thử cả 0x3C và 0x3D)
   Wire.begin(21, 22);
   bool oledOk = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
   if (!oledOk) {
@@ -312,7 +446,6 @@ void setup() {
     Serial.println("[OLED] Canh bao: Loi khoi tao SSD1306 tren I2C 21/22!");
   }
 
-  // Kết nối WiFi (chờ tối đa 6 giây trên Wokwi-GUEST)
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
   int wifiWait = 0;
@@ -324,6 +457,7 @@ void setup() {
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\n[WiFi] Da ket noi thanh cong!");
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
   } else {
     Serial.println("\n[WiFi] Chua ket noi duoc, se thu lai trong loop...");
   }
@@ -331,8 +465,8 @@ void setup() {
   mqttClient.setServer(mqtt_server, mqtt_port);
   mqttClient.setBufferSize(1024);
   mqttClient.setCallback(callback);
+  loadOfflineBufferFromNvs();
 
-  // Cập nhật OLED trạng thái STANDBY - Chờ khởi hành từ Web
   isTripActive = false;
   batchCode = "STANDBY";
   display.clearDisplay();
@@ -366,6 +500,11 @@ void loop() {
       WiFi.begin(ssid, password);
     }
   } else {
+    static bool ntpConfiguredInLoop = false;
+    if (!ntpConfiguredInLoop) {
+      configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+      ntpConfiguredInLoop = true;
+    }
     if (!mqttClient.connected()) {
       tryReconnectMQTT();
     } else {
@@ -373,7 +512,11 @@ void loop() {
     }
   }
 
-  // Đọc lệnh điều khiển từ Serial (RFC2217 Serial Bridge)
+  if (pendingOfflineFlush && !isSimulatedNetworkDrop && WiFi.status() == WL_CONNECTED) {
+    pendingOfflineFlush = false;
+    flushOfflineBuffer();
+  }
+
   if (Serial.available()) {
     String cmdStr = Serial.readStringUntil('\n');
     cmdStr.trim();
@@ -385,9 +528,11 @@ void loop() {
         if (strcmp(act, "END_TRIP") == 0 || strcmp(act, "RESET_PROFILE") == 0 || strcmp(act, "STANDBY") == 0) {
           updateProfileFromJson(cmdDoc);
         } else if (strcmp(act, "RELAY_ON") == 0 || strcmp(act, "COOLING_ON") == 0) {
+          manualRelayOverride = true;
           digitalWrite(PIN_RELAY, HIGH);
           Serial.println("[ACTUATION] RELAY KICH HOAT (LAM MAT / XA ETHYLENE)!");
         } else if (strcmp(act, "RELAY_OFF") == 0 || strcmp(act, "COOLING_OFF") == 0) {
+          manualRelayOverride = false;
           digitalWrite(PIN_RELAY, LOW);
           Serial.println("[ACTUATION] RELAY DA TAT.");
         } else if (strcmp(act, "SIMULATE_OFFLINE") == 0 || strcmp(act, "NETWORK_DROP") == 0) {
@@ -395,9 +540,9 @@ void loop() {
           Serial.println("[OFFLINE MODE] KICH HOAT MAT MANG 4G! Bat dau luu ban ghi vao bo dem Flash cuc bo.");
         } else if (strcmp(act, "SIMULATE_ONLINE") == 0 || strcmp(act, "NETWORK_RESTORE") == 0) {
           isSimulatedNetworkDrop = false;
-          Serial.println("[ONLINE RESTORED] DA KHOI PHUC MANG 4G! Tien hanh dong bo du lieu dem len Blockchain...");
-          flushOfflineBuffer();
-        } else if (strcmp(act, "SET_PROFILE") == 0 || cmdDoc.containsKey("batch_code") || cmdDoc.containsKey("batch")) {
+          pendingOfflineFlush = true;
+          Serial.println("[ONLINE RESTORED] DA KHOI PHUC MANG 4G! Xep hang dong bo du lieu dem len Blockchain...");
+        } else if (strcmp(act, "DOOR_OPEN") == 0 || strcmp(act, "DOOR_CLOSE") == 0 || strcmp(act, "SET_PROFILE") == 0 || cmdDoc.containsKey("batch_code") || cmdDoc.containsKey("batchCode") || cmdDoc.containsKey("batch")) {
           updateProfileFromJson(cmdDoc);
         }
       } else {
@@ -410,11 +555,13 @@ void loop() {
   if (now - lastSend >= sendInterval) {
     lastSend = now;
 
-    // Khi ở chế độ STANDBY: Chưa bấm bắt đầu trên Web -> Hiển thị màn hình chờ, KHÔNG phát telemetry
     if (!isTripActive) {
       digitalWrite(PIN_RELAY, LOW);
       digitalWrite(PIN_LED_RED, LOW);
-      noTone(PIN_BUZZER);
+      if (buzzerActive) {
+        noTone(PIN_BUZZER);
+        buzzerActive = false;
+      }
 
       display.clearDisplay();
       display.fillRect(0, 0, 128, 12, SSD1306_WHITE);
@@ -444,68 +591,161 @@ void loop() {
       return;
     }
 
-    float temp = dht.readTemperature();
-    float hum = dht.readHumidity();
+    float rawTemp = dht.readTemperature();
+    float rawHum = dht.readHumidity();
     int rawGas = analogRead(PIN_POT_GAS);
     float potGasVal = (rawGas / 4095.0) * 100.0;
     int rawW = analogRead(PIN_POT_WEIGHT);
-    // Tải trọng xe tải thùng lạnh: thang đo 0 - 2,000 kg (0 - 2 tấn)
+
     float weight = (rawW / 4095.0) * 2000.0;
-    if (weight < 50.0) weight = 500.0; // Tải trọng tiêu chuẩn nếu chưa xoay chiết áp
-    bool doorOpen = (digitalRead(PIN_SW_DOOR) == LOW);
+    bool hwDoorOpen = (digitalRead(PIN_SW_DOOR) == LOW);
+    bool doorOpen = hwDoorOpen || webDoorOpen;
     bool relayOn = (digitalRead(PIN_RELAY) == HIGH);
 
-    if (isnan(temp)) temp = 10.0;
-    if (isnan(hum)) hum = 90.0;
-
-    // 1. Dao động chu kỳ nén làm lạnh tự nhiên (+-0.35°C quanh giá trị cảm biến)
-    // Giúp biểu đồ vi khí hậu trên Web luôn có sóng lượn tự nhiên như thùng xe đang chạy thực tế
-    static float cycleAngle = 0.0;
-    cycleAngle += 0.30;
-    if (cycleAngle > 6.28318) cycleAngle = 0.0;
-    float naturalDrift = sin(cycleAngle) * 0.35;
-
-    // 2. Nồng độ khí sinh học nền tự nhiên của thực phẩm trong thùng kín
-    float baselineGas = 0.0;
-    if (strcmp(currentProfile.gasType, "C2H4") == 0) baselineGas = 11.5;
-    else if (strcmp(currentProfile.gasType, "TMA") == 0) baselineGas = 6.2;
-    else if (strcmp(currentProfile.gasType, "NH3") == 0) baselineGas = 7.5;
-    else if (strcmp(currentProfile.gasType, "Lactic") == 0) baselineGas = 5.0;
-
-    // Nếu người dùng xoay biến trở gas trên Wokwi (> 2 ppm) thì ưu tiên 100% giá trị xoay tay
-    float gasVal = (potGasVal > 2.0) ? potGasVal : (baselineGas + cos(cycleAngle * 0.7) * 0.4);
-
-    // [ACTUATOR COOLING & VENTILATION LOOP]:
-    // Khi Relay được bật (Lốc lạnh phụ / Quạt hút thông gió GPIO 14 kích hoạt):
-    // 1. Cưỡng bức làm mát nếu nhiệt độ vượt trần, hạ dần về ngưỡng cân bằng mục tiêu.
-    // 2. Quạt hút cưỡng bức thổi bớt khí chín ép Ethylene / khí độc ra ngoài thùng xe.
-    static float coolingOffset = 0.0;
-    static float ventingGasOffset = 0.0;
-
-    if (relayOn) {
-      float targetTemp = (currentProfile.minTemp + currentProfile.maxTemp) / 2.0;
-      if (temp - coolingOffset > targetTemp) {
-        coolingOffset += 0.5; // Lốc phụ làm mát giảm 0.5°C mỗi chu kỳ 2.5s
+    if (isnan(rawTemp) || isnan(rawHum)) {
+      Serial.println("[SENSOR ERROR] DHT22 read failed (NaN) - skipping telemetry fabricate!");
+      if (!manualRelayOverride) {
+        digitalWrite(PIN_RELAY, LOW);
       }
-      float targetGas = currentProfile.maxGas * 0.4;
-      if (gasVal - ventingGasOffset > targetGas) {
-        ventingGasOffset += 2.0; // Quạt hút xả 2.0 ppm khí gas mỗi chu kỳ 2.5s
-      }
-    } else {
-      // Khi tắt Relay: Mất nguồn làm mát phụ, nhiệt độ & khí gas quay lại giá trị môi trường thực
-      if (coolingOffset > 0.0) coolingOffset = max(0.0f, coolingOffset - 0.25f);
-      if (ventingGasOffset > 0.0) ventingGasOffset = max(0.0f, ventingGasOffset - 1.0f);
+      digitalWrite(PIN_LED_RED, HIGH);
+      return;
     }
 
-    float effectiveTemp = temp + naturalDrift - coolingOffset;
-    float effectiveGas = max(0.0f, gasVal - ventingGasOffset);
+    float safeMidTemp = currentProfile.configured
+        ? (currentProfile.minTemp + currentProfile.maxTemp) * 0.5f
+        : rawTemp;
+    float safeMidHum = (currentProfile.configured && currentProfile.maxHum > 0.0f)
+        ? (currentProfile.minHum + currentProfile.maxHum) * 0.5f
+        : rawHum;
 
-    // Logic kiểm tra vi phạm theo Profile riêng của từng ngành hàng
-    bool tempBreach = (effectiveTemp < currentProfile.minTemp || effectiveTemp > currentProfile.maxTemp);
-    bool gasBreach = (strcmp(currentProfile.gasType, "NONE") != 0) && (effectiveGas > currentProfile.maxGas);
-    bool isBreached = tempBreach || gasBreach || doorOpen;
+    if (!sensorCalibAnchored) {
+      dhtCalibRefTemp = rawTemp;
+      dhtCalibRefHum = rawHum;
+      potCalibRefGas = potGasVal;
+      sensorCalibAnchored = true;
+    }
 
-    static bool buzzerActive = false;
+    if (!userDhtTempOverride) {
+      if (fabsf(rawTemp - dhtCalibRefTemp) >= 0.45f) {
+        userDhtTempOverride = true;
+        dhtUserTargetTemp = rawTemp;
+        dhtCalibRefTemp = rawTemp;
+        coolingOffsetTemp = 0.0f;
+      }
+    } else if (fabsf(rawTemp - dhtUserTargetTemp) >= 0.35f) {
+      dhtUserTargetTemp = rawTemp;
+      bool rawInsideSafe = currentProfile.configured
+          && (rawTemp >= currentProfile.minTemp && rawTemp <= currentProfile.maxTemp);
+      if (!manualRelayOverride || rawInsideSafe) {
+        coolingOffsetTemp = 0.0f;
+      }
+    }
+
+    if (!userDhtHumOverride) {
+      if (fabsf(rawHum - dhtCalibRefHum) >= 1.5f) {
+        userDhtHumOverride = true;
+        dhtUserTargetHum = rawHum;
+        dhtCalibRefHum = rawHum;
+      }
+    } else if (fabsf(rawHum - dhtUserTargetHum) >= 1.2f) {
+      dhtUserTargetHum = rawHum;
+    }
+
+    if (!userPotGasOverride) {
+      if (fabsf(potGasVal - potCalibRefGas) >= 2.5f) {
+        userPotGasOverride = true;
+        potUserTargetGas = potGasVal;
+        potCalibRefGas = potGasVal;
+        coolingOffsetGas = 0.0f;
+      }
+    } else if (fabsf(potGasVal - potUserTargetGas) >= 2.0f) {
+      potUserTargetGas = potGasVal;
+      coolingOffsetGas = 0.0f;
+    }
+
+    if (doorOpen && !isPreCoolLoading) {
+
+      if (strcmp(currentProfile.category, "DELI_HOT") == 0) {
+        chamberTempOffset = fmaxf(-38.0f, chamberTempOffset - 1.35f);
+      } else {
+        chamberTempOffset = fminf(14.0f, chamberTempOffset + 0.72f);
+      }
+    } else if (chamberTempOffset != 0.0f) {
+      float coolRate = (relayOn || manualRelayOverride) ? 0.72f : 0.88f;
+      chamberTempOffset *= coolRate;
+      if (fabsf(chamberTempOffset) < 0.08f) {
+        chamberTempOffset = 0.0f;
+      }
+    }
+
+    float baseTempBeforeCool = (userDhtTempOverride ? dhtUserTargetTemp : safeMidTemp) + chamberTempOffset;
+
+    if (manualRelayOverride) {
+      digitalWrite(PIN_RELAY, HIGH);
+      relayOn = true;
+      if (currentProfile.configured) {
+        float curPreTemp = baseTempBeforeCool + coolingOffsetTemp;
+        if (strcmp(currentProfile.category, "DELI_HOT") == 0) {
+          if (curPreTemp < safeMidTemp - 0.08f) {
+            float deficit = safeMidTemp - curPreTemp;
+            float heatStep = fminf(deficit, fmaxf(0.85f, deficit * 0.28f));
+            coolingOffsetTemp += heatStep;
+          } else if (curPreTemp > safeMidTemp + 0.15f && coolingOffsetTemp > 0.0f) {
+            coolingOffsetTemp = fmaxf(0.0f, coolingOffsetTemp - fminf(curPreTemp - safeMidTemp, 0.5f));
+          }
+        } else {
+          if (curPreTemp > safeMidTemp + 0.08f) {
+            float excess = curPreTemp - safeMidTemp;
+            float dropStep = fminf(excess, fmaxf(0.75f, excess * 0.26f));
+            coolingOffsetTemp -= dropStep;
+          } else if (curPreTemp < safeMidTemp - 0.15f && coolingOffsetTemp < 0.0f) {
+            coolingOffsetTemp = fminf(0.0f, coolingOffsetTemp + fminf(safeMidTemp - curPreTemp, 0.5f));
+          }
+        }
+      }
+    } else {
+      if (digitalRead(PIN_RELAY) == HIGH) {
+        digitalWrite(PIN_RELAY, LOW);
+        relayOn = false;
+      }
+      if (coolingOffsetTemp != 0.0f) {
+        coolingOffsetTemp *= 0.86f;
+        if (fabsf(coolingOffsetTemp) < 0.08f) coolingOffsetTemp = 0.0f;
+      }
+    }
+
+    float tempHalfBand = currentProfile.configured ? fmaxf(0.6f, (currentProfile.maxTemp - currentProfile.minTemp) * 0.5f) : 1.5f;
+    float waveAmpTemp = userDhtTempOverride ? 0.03f : fminf(0.14f, tempHalfBand * 0.08f);
+    float tWave = sinf((float)millis() / 36000.0f) * waveAmpTemp + cosf((float)millis() / 82000.0f) * (waveAmpTemp * 0.35f);
+    float tJitter = ((float)((int)(esp_random() % 5) - 2)) * 0.01f;
+    float effectiveTemp = roundf((baseTempBeforeCool + coolingOffsetTemp + tWave + tJitter) * 100.0f) / 100.0f;
+
+    float baseHum = userDhtHumOverride ? dhtUserTargetHum : safeMidHum;
+    float hWave = userDhtHumOverride ? 0.0f : (cosf((float)millis() / 40000.0f) * 0.55f + sinf((float)millis() / 85000.0f) * 0.25f);
+    float effectiveHum = fmaxf(0.0f, fminf(100.0f, roundf((baseHum + hWave) * 100.0f) / 100.0f));
+
+    float effectiveGas = 0.0f;
+    if (strcmp(currentProfile.gasType, "NONE") != 0) {
+      float safeGasCenter = currentProfile.maxGas > 0.0f ? fminf(currentProfile.maxGas * 0.22f, 4.2f) : 3.2f;
+      float baseGas = userPotGasOverride ? potUserTargetGas : safeGasCenter;
+      if (manualRelayOverride && (baseGas + coolingOffsetGas) > safeGasCenter) {
+        float gExcess = (baseGas + coolingOffsetGas) - safeGasCenter;
+        coolingOffsetGas -= fminf(gExcess, fmaxf(1.2f, gExcess * 0.25f));
+      } else if (!manualRelayOverride && coolingOffsetGas != 0.0f) {
+        coolingOffsetGas *= 0.86f;
+        if (fabsf(coolingOffsetGas) < 0.1f) coolingOffsetGas = 0.0f;
+      }
+      float gWave = userPotGasOverride ? 0.0f : (sinf((float)millis() / 35000.0f) * (safeGasCenter * 0.10f) + ((float)((int)(esp_random() % 5) - 2)) * 0.05f);
+      float doorGasDrift = (doorOpen && !isPreCoolLoading) ? 2.2f : 0.0f;
+      effectiveGas = fmaxf(0.5f, fminf(150.0f, roundf((baseGas + coolingOffsetGas + gWave + doorGasDrift) * 10.0f) / 10.0f));
+    }
+
+    bool tempBreach = currentProfile.configured && (effectiveTemp < currentProfile.minTemp || effectiveTemp > currentProfile.maxTemp);
+    bool humBreach = currentProfile.configured && (currentProfile.maxHum > 0.0) && (effectiveHum < currentProfile.minHum || effectiveHum > currentProfile.maxHum);
+    bool gasBreach = currentProfile.configured && (strcmp(currentProfile.gasType, "NONE") != 0) && (effectiveGas > currentProfile.maxGas);
+    bool unauthorizedDoor = doorOpen && !isPreCoolLoading;
+    bool isBreached = tempBreach || humBreach || gasBreach || unauthorizedDoor;
+
     if (isBreached) {
       digitalWrite(PIN_LED_RED, HIGH);
       tone(PIN_BUZZER, 1200, 250);
@@ -518,25 +758,21 @@ void loop() {
       }
     }
 
-    bool isNetworkDown = isSimulatedNetworkDrop;
+    bool isNetworkDown = isSimulatedNetworkDrop || (WiFi.status() != WL_CONNECTED);
 
-    // Hiển thị OLED Dashboard trực quan, chữ lớn dễ nhìn!
     display.clearDisplay();
 
-    // 1. Header Bar đảo màu: Hiển thị trực tiếp MÃ LÔ HÀNG ĐANG CHỌN (batchCode) trên OLED
     display.fillRect(0, 0, 128, 10, SSD1306_WHITE);
     display.setTextColor(SSD1306_BLACK, SSD1306_WHITE);
     display.setTextSize(1);
     display.setCursor(2, 1);
     display.printf("%-16s %4s", batchCode.c_str(), isNetworkDown ? "OFFL" : (mqttClient.connected() ? "LIVE" : "SER"));
 
-    // 2. Nhiệt độ hiển thị CỠ LỚN (TextSize 2) cực kỳ rõ nét
     display.setTextColor(SSD1306_WHITE);
     display.setTextSize(2);
     display.setCursor(2, 13);
     display.printf("%.1fC", effectiveTemp);
 
-    // Kế bên là ngưỡng chuẩn & tên sản phẩm tóm tắt (TextSize 1)
     display.setTextSize(1);
     display.setCursor(76, 13);
     display.printf("%.0f-%.0fC", currentProfile.minTemp, currentProfile.maxTemp);
@@ -546,15 +782,12 @@ void loop() {
     shortProd[8] = '\0';
     display.printf("%s", shortProd);
 
-    // 3. Khí sinh học & Tải trọng (TextSize 1)
     display.setCursor(2, 33);
     display.printf("%s: %.1fppm  W:%.0fkg", currentProfile.gasType, effectiveGas, weight);
 
-    // 4. Trạng thái cửa thùng & Relay làm mát (TextSize 1)
     display.setCursor(2, 43);
     display.printf("Cua:%-4s Relay:%s", doorOpen ? "MO!" : "DONG", relayOn ? "[BAT]" : "[TAT]");
 
-    // 5. Thanh cảnh báo Banner nổi bật ở đáy màn hình
     if (isBreached) {
       display.fillRect(0, 53, 128, 11, SSD1306_WHITE);
       display.setTextColor(SSD1306_BLACK, SSD1306_WHITE);
@@ -587,13 +820,15 @@ void loop() {
     }
     display.display();
 
-    // Đóng gói JSON Telemetry phát đều đặn qua Serial Bridge (RFC2217) & MQTT
-    StaticJsonDocument<380> doc;
+    time_t nowEpoch = time(nullptr);
+    String isoRecordedAt = formatIsoTimestamp(nowEpoch);
+
+    StaticJsonDocument<768> doc;
     doc["batch_code"] = batchCode;
     doc["category"] = currentProfile.category;
-    doc["device_id"] = "ESP32-MULTI-01";
+    doc["device_id"] = deviceId;
     doc["temperature"] = serialized(String(effectiveTemp, 2));
-    doc["humidity"] = serialized(String(hum, 2));
+    doc["humidity"] = serialized(String(effectiveHum, 2));
     doc["gas_value"] = serialized(String(effectiveGas, 1));
     doc["gas_type"] = currentProfile.gasType;
     doc["weight_kg"] = serialized(String(weight, 1));
@@ -601,33 +836,44 @@ void loop() {
     doc["relay_cooling"] = relayOn;
     doc["is_breached"] = isBreached;
     doc["uptime_ms"] = (unsigned long)millis();
+    if (isoRecordedAt.length() > 0) {
+      doc["recorded_at"] = isoRecordedAt;
+    }
 
     if (isNetworkDown) {
       doc["buffered"] = true;
       doc["offline"] = true;
-      char bufOffline[420];
-      serializeJson(doc, bufOffline);
-      if (offlineBufferCount < MAX_OFFLINE_BUFFER) {
+      char bufOffline[320];
+      size_t written = serializeJson(doc, bufOffline, sizeof(bufOffline));
+      if (written > 0 && written < sizeof(bufOffline)) {
+        if (offlineBufferCount >= MAX_OFFLINE_BUFFER) {
+
+          memmove(&offlineBuffer[0], &offlineBuffer[1], sizeof(OfflineTelemetryRecord) * (MAX_OFFLINE_BUFFER - 1));
+          offlineBufferCount = MAX_OFFLINE_BUFFER - 1;
+        }
+        strncpy(offlineBuffer[offlineBufferCount].batchCode, batchCode.c_str(), sizeof(offlineBuffer[offlineBufferCount].batchCode) - 1);
+        offlineBuffer[offlineBufferCount].batchCode[sizeof(offlineBuffer[offlineBufferCount].batchCode) - 1] = '\0';
         strncpy(offlineBuffer[offlineBufferCount].json, bufOffline, sizeof(offlineBuffer[offlineBufferCount].json) - 1);
-        offlineBuffer[offlineBufferCount].recordedAtMillis = now;
+        offlineBuffer[offlineBufferCount].json[sizeof(offlineBuffer[offlineBufferCount].json) - 1] = '\0';
+        offlineBuffer[offlineBufferCount].recordedAtEpoch = nowEpoch;
         offlineBufferCount++;
-        Serial.printf("[OFFLINE BUFFER] Mat mang! Da luu goi #%d vao bo dem: Temp=%.1fC, Gas=%.1fppm\n",
+        saveOfflineBufferToNvs();
+        Serial.printf("[OFFLINE BUFFER] Mat mang! Da luu goi #%d vao NVS Flash: Temp=%.1fC, Gas=%.1fppm\n",
                       offlineBufferCount, effectiveTemp, effectiveGas);
-      } else {
-        Serial.println("[OFFLINE BUFFER] Bo dem da day (40 ban ghi).");
       }
     } else {
-      // Nếu vừa có mạng lại và còn dữ liệu đệm, xả đệm trước
+
       if (offlineBufferCount > 0) {
         flushOfflineBuffer();
       }
 
-      char buf[420];
-      serializeJson(doc, buf);
-      Serial.println("[Telemetry Sent] " + String(buf));
+      char buf[384];
+      serializeJson(doc, buf, sizeof(buf));
 
-      if (mqttClient.connected()) {
-        mqttClient.publish(topicTelemetry.c_str(), buf);
+      if (mqttClient.connected() && mqttClient.publish(topicTelemetry.c_str(), buf)) {
+        Serial.println("[MQTT Direct Sent] " + String(buf));
+      } else {
+        Serial.println("[Telemetry Fallback] " + String(buf));
       }
     }
   }

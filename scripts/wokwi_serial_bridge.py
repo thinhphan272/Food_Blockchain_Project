@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Wokwi Serial-to-MQTT Bridge for SmartChain IoT Cold-Chain
 Connects to Wokwi RFC2217 Serial Port (localhost:4000) and bridges:
@@ -6,41 +5,32 @@ Connects to Wokwi RFC2217 Serial Port (localhost:4000) and bridges:
 2. HiveMQ Commands -> ESP32 Serial (Downlink: RELAY_ON, RELAY_OFF, SET_PROFILE)
 """
 
-import sys
-import time
+from collections import deque
 import json
+import os
 import re
 import socket
 import threading
-import urllib.request
+import time
 import paho.mqtt.client as mqtt
+import unicodedata
 
-# Ensure unbuffered stdout
 import functools
 print = functools.partial(print, flush=True)
 
-MQTT_BROKER = "broker.hivemq.com"
-MQTT_PORT = 1883
-RFC2217_HOST = "127.0.0.1"
-RFC2217_PORT = 4000
-CMD_TOPIC = "smartchain/device/ESP32-MULTI-01/cmd"
+MQTT_BROKER = os.environ.get("SMARTCHAIN_MQTT_HOST", "broker.hivemq.com")
+MQTT_PORT = int(os.environ.get("SMARTCHAIN_MQTT_PORT", "1883"))
+RFC2217_HOST = os.environ.get("SMARTCHAIN_RFC2217_HOST", "127.0.0.1")
+RFC2217_PORT = int(os.environ.get("SMARTCHAIN_RFC2217_PORT", "4000"))
 
 serial_sock = None
 serial_lock = threading.Lock()
+pending_mqtt_queue = deque(maxlen=200)
+pending_queue_lock = threading.Lock()
 last_profile_payload = None
 last_sent_payload = None
 last_sent_time = 0
-
-CATEGORY_PROFILES = {
-    "VEG_FRUIT": {"min_temp": 8.0, "max_temp": 12.0, "gas_type": "C2H4", "max_gas": 25.0},
-    "DEEP_FROZEN": {"min_temp": -22.0, "max_temp": -18.0, "gas_type": "NONE", "max_gas": 0.0},
-    "CHILLED_MEAT": {"min_temp": 0.0, "max_temp": 4.0, "gas_type": "NH3", "max_gas": 20.0},
-    "DAIRY": {"min_temp": 2.0, "max_temp": 6.0, "gas_type": "Lactic", "max_gas": 15.0},
-    "SEAFOOD": {"min_temp": -2.0, "max_temp": 2.0, "gas_type": "TMA", "max_gas": 10.0},
-    "DELI_HOT": {"min_temp": 60.0, "max_temp": 75.0, "gas_type": "NONE", "max_gas": 0.0},
-}
-
-import unicodedata
+last_standby_resync_time = 0
 
 def clean_ascii(s):
     if not s:
@@ -50,39 +40,6 @@ def clean_ascii(s):
         if not unicodedata.combining(c)
     )
     return text.replace("Đ", "D").replace("đ", "d").strip()
-
-def fetch_active_in_transit_profile():
-    try:
-        url = "http://127.0.0.1:8080/api/v1/batches"
-        req = urllib.request.Request(url, headers={'User-Agent': 'WokwiBridge/1.0'})
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
-            if resp.status == 200:
-                batches = json.loads(resp.read().decode('utf-8'))
-                for b in batches:
-                    if b.get("status") == "IN_TRANSIT":
-                        b_code = b.get("batchCode") or b.get("batch_code")
-                        b_prod = b.get("productName") or b.get("product_name") or "Thuc pham"
-                        b_prod_clean = clean_ascii(b_prod)[:25]
-                        b_cat = (b.get("category") or b.get("category_code") or "VEG_FRUIT").upper()
-                        tj = b.get("transportJourney") or b.get("transport_journey") or {}
-                        plate = tj.get("vehicle_plate") or "49C-567.89"
-                        prof = CATEGORY_PROFILES.get(b_cat, CATEGORY_PROFILES["VEG_FRUIT"])
-                        payload = json.dumps({
-                            "command": "SET_PROFILE",
-                            "batch_code": b_code,
-                            "product_name": b_prod_clean,
-                            "category": b_cat,
-                            "min_temp": prof["min_temp"],
-                            "max_temp": prof["max_temp"],
-                            "gas_type": prof["gas_type"],
-                            "max_gas": prof["max_gas"],
-                            "vehicle_id": plate,
-                            "device_id": "ESP32-MULTI-01"
-                        })
-                        return payload
-    except Exception as e:
-        print(f"[BRIDGE FETCH ERR] {e}")
-    return None
 
 def send_to_wokwi(payload_str):
     with serial_lock:
@@ -95,10 +52,19 @@ def send_to_wokwi(payload_str):
                 print(f"[BRIDGE SEND ERR] {e}")
     return False
 
-def on_mqtt_connect(client, userdata, flags, rc):
+def on_mqtt_connect(client, userdata, flags, rc, properties=None):
     print(f"[MQTT] Connected to {MQTT_BROKER}:{MQTT_PORT} (rc={rc})")
     client.subscribe("smartchain/device/#")
-    print(f"[MQTT] Subscribed to downlink command topics: smartchain/device/#")
+    print("[MQTT] Subscribed to downlink command topics: smartchain/device/#")
+    with pending_queue_lock:
+        while pending_mqtt_queue:
+            q_topic, q_payload = pending_mqtt_queue[0]
+            info = client.publish(q_topic, q_payload, qos=1)
+            if info.rc == mqtt.MQTT_ERR_SUCCESS:
+                pending_mqtt_queue.popleft()
+                print(f"[BRIDGE FLUSH] Published queued telemetry -> {q_topic}")
+            else:
+                break
 
 def on_mqtt_message(client, userdata, msg):
     global last_profile_payload, last_sent_payload, last_sent_time
@@ -116,7 +82,7 @@ def on_mqtt_message(client, userdata, msg):
         last_profile_payload = None
         send_to_wokwi(payload)
     elif "SET_PROFILE" in payload or "batch_code" in payload:
-        # Làm sạch các ký tự tiếng Việt có dấu để Wokwi SSD1306 và UART parse an toàn
+
         try:
             parsed = json.loads(payload)
             if "product_name" in parsed:
@@ -129,7 +95,10 @@ def on_mqtt_message(client, userdata, msg):
     else:
         send_to_wokwi(payload)
 
-mqtt_client = mqtt.Client()
+if hasattr(mqtt, "CallbackAPIVersion"):
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+else:
+    mqtt_client = mqtt.Client()
 mqtt_client.on_connect = on_mqtt_connect
 mqtt_client.on_message = on_mqtt_message
 
@@ -144,7 +113,7 @@ def start_mqtt():
             time.sleep(5)
 
 def run_bridge():
-    global serial_sock
+    global serial_sock, last_standby_resync_time
     mqtt_thread = threading.Thread(target=start_mqtt, daemon=True)
     mqtt_thread.start()
 
@@ -169,7 +138,9 @@ def run_bridge():
             s.settimeout(None)
             with serial_lock:
                 serial_sock = s
-            print("[BRIDGE] Connected to Wokwi Serial Port (RFC2217)! Thiết bị ở chế độ STANDBY chờ tài xế bấm Bắt đầu chuyến xe trên Web.")
+            print("[BRIDGE] Connected to Wokwi Serial Port (RFC2217)! Chờ ESP32 khởi động xong (STANDBY) để đồng bộ OTA...")
+            serial_connected_at = time.time()
+            initial_resync_done = False
 
             buffer = ""
             while True:
@@ -177,12 +148,30 @@ def run_bridge():
                 if not data:
                     print("[BRIDGE] Wokwi disconnected.")
                     break
-                # Filter RFC2217 IAC (0xFF) Telnet options if present
+
                 clean_bytes = bytearray()
                 i = 0
                 while i < len(data):
                     if data[i] == 0xFF:
-                        i += 3 # Skip IAC sequences
+                        if i + 1 >= len(data):
+                            break
+                        cmd = data[i + 1]
+                        if cmd == 0xFA:
+                            i += 2
+                            while i + 1 < len(data):
+                                if data[i] == 0xFF and data[i + 1] == 0xF0:
+                                    i += 2
+                                    break
+                                i += 1
+                            else:
+                                i = len(data)
+                        elif cmd in (0xFB, 0xFC, 0xFD, 0xFE):
+                            i += 3
+                        elif cmd == 0xFF:
+                            clean_bytes.append(0xFF)
+                            i += 2
+                        else:
+                            i += 2
                     else:
                         clean_bytes.append(data[i])
                         i += 1
@@ -196,20 +185,43 @@ def run_bridge():
                     if not line:
                         continue
 
-                    # Print firmware logs
-                    if "[STANDBY]" in line:
-                        print(f"[WOKWI STANDBY] {line}")
-                    elif "[Telemetry Sent]" in line or "[Offline Backfill]" in line or "batch_code" in line:
+                    if "[STANDBY]" in line or "[SYSTEM] ESP32 o che do STANDBY" in line:
+                        if "[STANDBY]" in line:
+                            print(f"[WOKWI STANDBY] {line}")
+                        else:
+                            print(f"[WOKWI LOG] {line}")
+                        now_sync = time.time()
+                        if last_profile_payload and (now_sync - last_standby_resync_time >= 3.0):
+                            if send_to_wokwi(last_profile_payload):
+                                last_standby_resync_time = now_sync
+                                initial_resync_done = True
+                                print("[BRIDGE] Synced active OTA profile after ESP32 STANDBY ready!")
+                    elif not initial_resync_done and last_profile_payload and (time.time() - serial_connected_at >= 2.5):
+                        if send_to_wokwi(last_profile_payload):
+                            initial_resync_done = True
+                            last_standby_resync_time = time.time()
+                            print("[BRIDGE] Delayed OTA re-sync sent after ESP32 boot.")
+                    elif "[MQTT Direct Sent]" in line or "[Offline Backfill Direct]" in line:
+
+                        print(f"[WOKWI MQTT DIRECT] {line}")
+                    elif ("[Telemetry Sent]" in line or "[Telemetry Fallback]" in line or "[Offline Backfill]" in line or "batch_code" in line) and "[MQTT Inbound]" not in line:
                         match = json_pattern.search(line)
                         if match:
                             raw_json = match.group(0)
                             try:
                                 parsed = json.loads(raw_json)
+                                if parsed.get("command") or parsed.get("temperature") is None:
+                                    continue
                                 batch = parsed.get("batch_code", "STANDBY")
                                 if batch == "STANDBY":
                                     continue
                                 topic = f"smartchain/telemetry/{batch}"
-                                mqtt_client.publish(topic, raw_json, qos=1)
+                                pub_info = mqtt_client.publish(topic, raw_json, qos=1)
+                                if pub_info.rc != mqtt.MQTT_ERR_SUCCESS:
+                                    with pending_queue_lock:
+                                        pending_mqtt_queue.append((topic, raw_json))
+                                    print(f"[MQTT BUFFER] Broker disconnected (rc={pub_info.rc}), queued packet for {batch}")
+                                    continue
                                 temp = parsed.get("temperature", "?")
                                 gas = parsed.get("gas_value", "?")
                                 is_offline = parsed.get("buffered", False) or parsed.get("offline", False)
