@@ -1,19 +1,26 @@
 package com.smartchain.controller;
 
 import com.smartchain.dto.SensorTelemetryDto;
+import com.smartchain.entity.OrderItem;
 import com.smartchain.entity.StorageProfile;
 import com.smartchain.model.BlockchainBlock;
 import com.smartchain.model.FoodBatchDocument;
+import com.smartchain.repository.mysql.OrderItemRepository;
 import com.smartchain.repository.mysql.RoleRepository;
 import com.smartchain.repository.mysql.StorageProfileRepository;
 import com.smartchain.repository.mysql.UserRepository;
 import com.smartchain.service.*;
+import javax.sql.DataSource;
+import java.sql.Connection;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 
 import java.nio.charset.StandardCharsets;
@@ -23,11 +30,6 @@ import java.time.ZoneOffset;
 import java.util.*;
 import java.util.stream.Collectors;
 
-/**
- * Bộ điều khiển trung tâm phục vụ 100% quy trình 6 Giai đoạn của Hệ thống Truy
- * xuất Nguồn gốc Siêu thị
- * và Bảng điều khiển 5 Cơ sở dữ liệu NoSQL Polyglot.
- */
 @RestController
 @RequestMapping("/api/v1")
 @CrossOrigin(origins = "*")
@@ -36,6 +38,8 @@ public class SupplyChainWorkflowController {
     private final StorageProfileRepository profileRepository;
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
+    private final OrderItemRepository orderItemRepository;
+    private final DataSource dataSource;
     private final BlockchainLedgerService blockchainService;
     private final CassandraTelemetryService cassandraService;
     private final RedisPolyglotService redisService;
@@ -43,37 +47,62 @@ public class SupplyChainWorkflowController {
     private final AiShelfLifePredictionService aiService;
     private final MqttIngestionService mqttService;
     private final SimpMessagingTemplate messagingTemplate;
-
-    private final List<Map<String, Object>> dynamicCompletedTrips = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final ObjectMapper objectMapper;
 
     @Value("${MYSQL_HOST:localhost}")
     private String mysqlHost;
 
-    @Value("${REDIS_HOST:localhost}")
+    @Value("${MYSQL_PORT:3306}")
+    private String mysqlPort;
+
+    @Value("${MYSQL_DATABASE:supermarket_db}")
+    private String mysqlDatabase;
+
+    @Value("${spring.data.redis.host:${REDIS_HOST:localhost}}")
     private String redisHost;
+
+    @Value("${spring.data.redis.port:${REDIS_PORT:6379}}")
+    private String redisPort;
 
     @Value("${MONGO_HOST:localhost}")
     private String mongoHost;
 
-    @Value("${CASSANDRA_HOST:localhost}")
+    @Value("${MONGO_PORT:27017}")
+    private String mongoPort;
+
+    @Value("${MONGO_DATABASE:supermarket_mongo}")
+    private String mongoDatabase;
+
+    @Value("${spring.cassandra.contact-points:${CASSANDRA_CONTACT_POINTS:${CASSANDRA_HOST:localhost}}}")
     private String cassandraHost;
+
+    @Value("${spring.cassandra.port:${CASSANDRA_PORT:9042}}")
+    private String cassandraPort;
 
     @Value("${NEO4J_HOST:localhost}")
     private String neo4jHost;
 
+    @Value("${NEO4J_BOLT_PORT:7687}")
+    private String neo4jPort;
+
     public SupplyChainWorkflowController(StorageProfileRepository profileRepository,
             UserRepository userRepository,
             RoleRepository roleRepository,
+            OrderItemRepository orderItemRepository,
+            DataSource dataSource,
             BlockchainLedgerService blockchainService,
             CassandraTelemetryService cassandraService,
             RedisPolyglotService redisService,
             Neo4jSupplyChainService neo4jService,
             AiShelfLifePredictionService aiService,
             MqttIngestionService mqttService,
-            SimpMessagingTemplate messagingTemplate) {
+            SimpMessagingTemplate messagingTemplate,
+            ObjectMapper objectMapper) {
         this.profileRepository = profileRepository;
         this.userRepository = userRepository;
         this.roleRepository = roleRepository;
+        this.orderItemRepository = orderItemRepository;
+        this.dataSource = dataSource;
         this.blockchainService = blockchainService;
         this.cassandraService = cassandraService;
         this.redisService = redisService;
@@ -81,69 +110,406 @@ public class SupplyChainWorkflowController {
         this.aiService = aiService;
         this.mqttService = mqttService;
         this.messagingTemplate = messagingTemplate;
+        this.objectMapper = objectMapper;
     }
 
-    // Phase 1: Batch Genesis, Dual QR Serialization & Merkle Ledger
+    private String safeTrim(Map<?, ?> map, String key, String fallback) {
+        if (map == null || key == null) return fallback;
+        Object val = map.get(key);
+        if (val == null) return fallback;
+        String s = String.valueOf(val).trim();
+        return (s.isEmpty() || "null".equalsIgnoreCase(s)) ? fallback : s;
+    }
+
+    private String safeTrim(Map<?, ?> map, String key) {
+        return safeTrim(map, key, "");
+    }
+
+    private String formatStatusVi(String status) {
+        if (status == null || status.isBlank()) {
+            return "Không xác định";
+        }
+        return switch (status.trim().toUpperCase()) {
+            case "CREATED" -> "Chờ phân xe";
+            case "ASSIGNED_PENDING" -> "Chờ tài xế nhận";
+            case "READY_FOR_PICKUP" -> "Chờ khởi hành";
+            case "IN_TRANSIT" -> "Đang vận chuyển";
+            case "DELIVERED", "ARRIVED_AT_STORE" -> "Đã tới siêu thị";
+            case "QC_ACCEPTED" -> "Đã qua kiểm định";
+            case "QC_REJECTED" -> "Không đạt kiểm định";
+            case "RECALL_PENDING_PRODUCER" -> "Chờ thu hồi";
+            case "RECALLED" -> "Đã thu hồi";
+            case "ON_SHELF" -> "Đang bày bán";
+            case "SOLD", "SOLD_SEAL_VOID", "POS_SOLD_SEAL_VOID" -> "Đã bán";
+            default -> status;
+        };
+    }
+
+    private String safeTrimFirst(Map<?, ?> map, String fallback, String... keys) {
+        if (map == null || keys == null) return fallback;
+        for (String k : keys) {
+            String v = safeTrim(map, k, "");
+            if (!v.isEmpty()) return v;
+        }
+        return fallback;
+    }
+
+    private boolean isAuthenticated(Authentication auth) {
+        return auth != null && auth.isAuthenticated() && !"anonymousUser".equalsIgnoreCase(auth.getName());
+    }
+
+    private boolean hasRole(Authentication auth, String role) {
+        if (!isAuthenticated(auth) || auth.getAuthorities() == null) return false;
+        String prefixed = "ROLE_" + role;
+        return auth.getAuthorities().stream()
+                .anyMatch(a -> role.equalsIgnoreCase(a.getAuthority()) || prefixed.equalsIgnoreCase(a.getAuthority()));
+    }
+
+    private boolean isAdmin(Authentication auth) {
+        return hasRole(auth, "ADMIN");
+    }
+
+    private String resolveCallerRole(Authentication auth, String defaultRole) {
+        if (isAdmin(auth)) return "ADMIN";
+        for (String r : List.of("PRODUCER", "LOGISTICS_DRIVER", "QC_INSPECTOR", "SHELF_OPERATOR", "CASHIER", "CONSUMER")) {
+            if (hasRole(auth, r)) return r;
+        }
+        return defaultRole;
+    }
+
+    private com.smartchain.entity.User findActiveProducerByUsernameOrFarm(String producerUsername, String farmName) {
+        String targetUser = producerUsername != null ? producerUsername.trim() : "";
+        String targetFarm = farmName != null ? farmName.trim() : "";
+        List<com.smartchain.entity.User> producers = userRepository.findAll().stream()
+                .filter(u -> u.getRole() != null && "PRODUCER".equalsIgnoreCase(u.getRole().getRoleName())
+                        && Boolean.TRUE.equals(u.getIsActive()))
+                .toList();
+        if (!targetUser.isEmpty() && !"admin".equalsIgnoreCase(targetUser)) {
+            return producers.stream()
+                    .filter(u -> targetUser.equalsIgnoreCase(u.getUsername()))
+                    .findFirst()
+                    .orElse(null);
+        }
+        if (!targetFarm.isEmpty()) {
+            return producers.stream()
+                    .filter(u -> u.getAssignedEntity() != null && targetFarm.equalsIgnoreCase(u.getAssignedEntity().trim()))
+                    .findFirst()
+                    .orElse(null);
+        }
+        return null;
+    }
+
+    private boolean isProducerOwner(Authentication auth, FoodBatchDocument batch) {
+        if (batch == null) return false;
+        if (isAdmin(auth)) return true;
+        if (!hasRole(auth, "PRODUCER")) return false;
+        String uname = auth.getName() != null ? auth.getName().trim().toLowerCase() : "";
+        String createdBy = batch.getCreatedBy() != null ? batch.getCreatedBy().trim().toLowerCase() : "";
+        if (!createdBy.isEmpty() && !"admin".equals(createdBy)) return createdBy.equals(uname);
+        com.smartchain.entity.User u = userRepository.findByUsernameIgnoreCase(uname).orElse(null);
+        String entityLower = (u != null && u.getAssignedEntity() != null) ? u.getAssignedEntity().trim().toLowerCase() : "";
+        String fName = batch.getFarmName() != null ? batch.getFarmName().trim().toLowerCase() : "";
+        return !entityLower.isEmpty() && entityLower.equals(fName);
+    }
+
+    private boolean isDriverAssigned(Authentication auth, FoodBatchDocument batch) {
+        if (batch == null) return false;
+        if (isAdmin(auth)) return true;
+        if (!hasRole(auth, "LOGISTICS_DRIVER")) return false;
+        String uname = auth.getName() != null ? auth.getName().trim().toLowerCase() : "";
+        Map<String, Object> tj = batch.getTransportJourney();
+        if (tj == null) return false;
+        String tjUser = safeTrim(tj, "driver_username", "").toLowerCase();
+        if (!tjUser.isEmpty()) return tjUser.equals(uname);
+        com.smartchain.entity.User drv = userRepository.findByUsernameIgnoreCase(uname).orElse(null);
+        String drvPlate = (drv != null && drv.getAssignedEntity() != null)
+                ? drv.getAssignedEntity().replaceAll("^Xe[^0-9A-Z]*", "").trim().toUpperCase() : "";
+        String drvFull = (drv != null && drv.getFullName() != null) ? drv.getFullName().trim().toLowerCase() : "";
+        String tjPlate = safeTrim(tj, "vehicle_plate", "").toUpperCase();
+        String tjDriver = safeTrim(tj, "driver_name", "").toLowerCase();
+        return (!drvPlate.isEmpty() && !tjPlate.isEmpty() && tjPlate.contains(drvPlate))
+                || (!drvFull.isEmpty() && !tjDriver.isEmpty() && tjDriver.equals(drvFull));
+    }
+
+    @GetMapping("/system/health")
+    public ResponseEntity<Map<String, Object>> systemHealth() {
+        boolean mysqlLive = false;
+        try (Connection conn = dataSource.getConnection()) {
+            mysqlLive = conn != null && !conn.isClosed();
+        } catch (Exception ignored) {
+        }
+        return ResponseEntity.ok(Map.of(
+                "status", "UP",
+                "mysqlLive", mysqlLive,
+                "mongoLive", blockchainService.isLiveConnected(),
+                "redisLive", redisService.isLiveConnected(),
+                "cassandraLive", cassandraService.isLiveConnected(),
+                "neo4jLive", neo4jService.isLiveConnected(),
+                "timestamp", Instant.now().toString()
+        ));
+    }
+
     @GetMapping("/batches")
     public ResponseEntity<List<FoodBatchDocument>> getAllBatches() {
-        return ResponseEntity.ok(blockchainService.findAllBatches());
+        List<FoodBatchDocument> all = blockchainService.findAllBatches();
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || "anonymousUser".equalsIgnoreCase(auth.getName())) {
+            return ResponseEntity.ok(all.stream()
+                    .filter(b -> "ON_SHELF".equalsIgnoreCase(b.getStatus()))
+                    .toList());
+        }
+        boolean isAdmin = auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+        if (isAdmin) {
+            return ResponseEntity.ok(all);
+        }
+        String uname = auth.getName() != null ? auth.getName().trim().toLowerCase() : "";
+        boolean isProducer = auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_PRODUCER".equals(a.getAuthority()) || "PRODUCER".equals(a.getAuthority()));
+        boolean isDriver = auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_LOGISTICS_DRIVER".equals(a.getAuthority()) || "LOGISTICS_DRIVER".equals(a.getAuthority()));
+        boolean isConsumer = auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_CONSUMER".equals(a.getAuthority()) || "CONSUMER".equals(a.getAuthority()));
+
+        if (isProducer) {
+            com.smartchain.entity.User user = userRepository.findByUsernameIgnoreCase(uname).orElse(null);
+            String entityLower = user != null && user.getAssignedEntity() != null
+                    ? user.getAssignedEntity().trim().toLowerCase() : "";
+            return ResponseEntity.ok(all.stream().filter(b -> {
+                String cBy = b.getCreatedBy() != null ? b.getCreatedBy().trim().toLowerCase() : "";
+                if (!cBy.isEmpty() && !"admin".equals(cBy)) return cBy.equals(uname);
+                String fName = b.getFarmName() != null ? b.getFarmName().trim().toLowerCase() : "";
+                return !entityLower.isEmpty() && entityLower.equals(fName);
+            }).toList());
+        }
+        if (isDriver) {
+            com.smartchain.entity.User user = userRepository.findByUsername(uname).orElse(null);
+            String driverFull = user != null && user.getFullName() != null ? user.getFullName().trim().toLowerCase() : "";
+            String driverPlate = user != null && user.getAssignedEntity() != null
+                    ? user.getAssignedEntity().replaceAll("^Xe[^0-9A-Z]*", "").trim().toUpperCase() : "";
+            return ResponseEntity.ok(all.stream().filter(b -> {
+                Map<String, Object> tj = b.getTransportJourney();
+                if (tj == null) return false;
+                String tjUser = String.valueOf(tj.getOrDefault("driver_username", "")).trim().toLowerCase();
+                if (!tjUser.isEmpty()) return tjUser.equals(uname);
+                String tjPlate = String.valueOf(tj.getOrDefault("vehicle_plate", "")).trim().toUpperCase();
+                String tjDriver = String.valueOf(tj.getOrDefault("driver_name", "")).trim().toLowerCase();
+                return (!driverPlate.isEmpty() && !tjPlate.isEmpty() && tjPlate.contains(driverPlate))
+                        || (!driverFull.isEmpty() && !tjDriver.isEmpty() && tjDriver.equals(driverFull));
+            }).toList());
+        }
+        if (isConsumer) {
+            return ResponseEntity.ok(all.stream()
+                    .filter(b -> "ON_SHELF".equalsIgnoreCase(b.getStatus()))
+                    .toList());
+        }
+        return ResponseEntity.ok(all);
     }
 
     @GetMapping("/batches/{batchCode}")
     public ResponseEntity<?> getBatchDetail(@PathVariable String batchCode) {
-        return blockchainService.findBatchByCode(batchCode)
-                .map(ResponseEntity::ok)
-                .orElse(ResponseEntity.notFound().build());
+        Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
+        if (batchOpt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        FoodBatchDocument batch = batchOpt.get();
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        boolean unauthenticated = auth == null || !auth.isAuthenticated()
+                || "anonymousUser".equalsIgnoreCase(auth.getName());
+        boolean hasEnterpriseRole = !unauthenticated && auth.getAuthorities().stream().anyMatch(a -> {
+            String au = a.getAuthority();
+            return "ROLE_ADMIN".equals(au) || "ADMIN".equals(au)
+                    || "ROLE_PRODUCER".equals(au) || "PRODUCER".equals(au)
+                    || "ROLE_LOGISTICS_DRIVER".equals(au) || "LOGISTICS_DRIVER".equals(au)
+                    || "ROLE_QC_INSPECTOR".equals(au) || "QC_INSPECTOR".equals(au)
+                    || "ROLE_SHELF_OPERATOR".equals(au) || "SHELF_OPERATOR".equals(au)
+                    || "ROLE_CASHIER".equals(au) || "CASHIER".equals(au);
+        });
+        if (!hasEnterpriseRole) {
+            String st = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+            if (!"ON_SHELF".equals(st) && !"SOLD".equals(st)) {
+                return ResponseEntity.status(403).body(Map.of(
+                        "error", "ACCESS_DENIED",
+                        "message", "Người tiêu dùng chỉ được xem thông tin lô hàng đã lên kệ (ON_SHELF / SOLD)."));
+            }
+        } else if (!isAdmin(auth)) {
+            if (hasRole(auth, "PRODUCER") && !hasRole(auth, "QC_INSPECTOR")
+                    && !hasRole(auth, "SHELF_OPERATOR") && !hasRole(auth, "CASHIER")
+                    && !isProducerOwner(auth, batch)) {
+                return ResponseEntity.status(403).body(Map.of(
+                        "error", "ACCESS_DENIED",
+                        "message", "Bạn không có quyền truy cập lô hàng thuộc nông trại khác!"));
+            }
+            if (hasRole(auth, "LOGISTICS_DRIVER") && !hasRole(auth, "QC_INSPECTOR")
+                    && !hasRole(auth, "SHELF_OPERATOR") && !hasRole(auth, "CASHIER")
+                    && !isDriverAssigned(auth, batch)) {
+                return ResponseEntity.status(403).body(Map.of(
+                        "error", "ACCESS_DENIED",
+                        "message", "Bạn không có quyền xem lô hàng không thuộc chuyến xe của mình!"));
+            }
+        }
+        return ResponseEntity.ok(batch);
+    }
+
+    private String generateNextSequentialBatchCode(String category) {
+        String prefix = switch (category != null ? category : "VEG_FRUIT") {
+            case "CHILLED_MEAT" -> "LOT-MEAT-2026-";
+            case "FRESH_SEAFOOD" -> "LOT-SEA-2026-";
+            case "DAIRY" -> "LOT-DAIRY-2026-";
+            case "DEEP_FROZEN" -> "LOT-FROZEN-2026-";
+            case "DELI_HOT" -> "LOT-DELI-2026-";
+            default -> "LOT-VEG-2026-";
+        };
+        int maxSeq = 0;
+        for (FoodBatchDocument b : blockchainService.findAllBatches()) {
+            String code = b != null ? b.getBatchCode() : null;
+            if (code != null && code.toUpperCase().startsWith(prefix)) {
+                String tail = code.substring(prefix.length()).replaceAll("\\D.*", "");
+                if (!tail.isEmpty()) {
+                    try {
+                        int n = Integer.parseInt(tail);
+                        if (n > maxSeq) maxSeq = n;
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        int nextSeq = maxSeq + 1;
+        String candidate = prefix + String.format("%03d", nextSeq);
+        while (blockchainService.findBatchByCode(candidate).isPresent()) {
+            nextSeq++;
+            candidate = prefix + String.format("%03d", nextSeq);
+        }
+        return candidate;
     }
 
     @SuppressWarnings("unchecked")
     @PostMapping("/batches")
     public ResponseEntity<?> createPolymorphicBatch(@RequestBody Map<String, Object> body) {
-        String batchCode = String.valueOf(body.getOrDefault("batch_code",
-                body.getOrDefault("batchCode", "LOT-NEW-" + (System.currentTimeMillis() % 10000)))).trim();
+        String rawCategory = safeTrimFirst(body, "VEG_FRUIT", "category", "categoryCode").toUpperCase();
+        String category = MqttIngestionService.normalizeCategoryAlias(rawCategory);
+        String batchCode = safeTrimFirst(body, "", "batch_code", "batchCode").toUpperCase();
+        if (batchCode.isEmpty()) {
+            batchCode = generateNextSequentialBatchCode(category);
+        }
 
         if (blockchainService.findBatchByCode(batchCode).isPresent()) {
             return ResponseEntity.badRequest().body(Map.of(
                     "status", "ERROR",
                     "error", "DUPLICATE_BATCH_CODE",
-                    "message", "Mã lô hàng '" + batchCode + "' đã tồn tại trên Sổ cái Blockchain! Vui lòng nhập mã lô khác."));
+                    "message",
+                    "Mã lô hàng '" + batchCode + "' đã tồn tại trên Sổ cái Blockchain! Vui lòng nhập mã lô khác."));
         }
-        String productName = String
-                .valueOf(body.getOrDefault("product_name", body.getOrDefault("productName", "Thực phẩm Tươi sống")));
-        String category = String.valueOf(body.getOrDefault("category", body.getOrDefault("categoryCode", "VEG_FRUIT")))
-                .toUpperCase();
-        String farmName = String.valueOf(body.getOrDefault("farm_name",
-                body.getOrDefault("farmName", body.getOrDefault("farmOrigin", "Nông trại Liên kết VietGAP"))));
-        int packageCount = body.get("package_count") instanceof Number p1 ? p1.intValue()
-                : (body.get("packageCount") instanceof Number p2 ? p2.intValue() : 50);
+        String productName = safeTrimFirst(body, "Thực phẩm Tươi sống", "product_name", "productName");
+        String farmName = safeTrimFirst(body, "Nông trại Liên kết VietGAP", "farm_name", "farmName", "farmOrigin");
+
+        for (String numKey : List.of("total_weight_kg", "totalWeightKg", "weightKg", "weight_kg",
+                "package_count", "packageCount", "weight_per_package_kg", "weightPerPackageKg",
+                "units_per_package", "unitsPerPackage", "unit_count", "unitCount", "unit_weight_kg", "unitWeightKg")) {
+            if (body != null && body.get(numKey) instanceof Number numVal && numVal.doubleValue() <= 0) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "INVALID_QUANTITY",
+                        "message", "Trường " + numKey + " phải lớn hơn 0!"));
+            }
+        }
+        if (body != null && ((body.get("unit_price") instanceof Number np1 && np1.doubleValue() < 0)
+                || (body.get("unitPrice") instanceof Number np2 && np2.doubleValue() < 0))) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_PRICE",
+                    "message", "Đơn giá sản phẩm không được âm!"));
+        }
+
+        double explicitTotalWeight = body.get("total_weight_kg") instanceof Number tw1 ? tw1.doubleValue()
+                : (body.get("totalWeightKg") instanceof Number tw2 ? tw2.doubleValue()
+                        : (body.get("weightKg") instanceof Number w1 ? w1.doubleValue()
+                                : (body.get("weight_kg") instanceof Number w2 ? w2.doubleValue() : 0.0)));
+
+        boolean hasExplicitPackageCount = body.get("package_count") instanceof Number
+                || body.get("packageCount") instanceof Number;
+        boolean hasExplicitWeightPerPkg = body.get("weight_per_package_kg") instanceof Number
+                || body.get("weightPerPackageKg") instanceof Number;
+
         double weightPerPackage = body.get("weight_per_package_kg") instanceof Number wp1 ? wp1.doubleValue()
                 : (body.get("weightPerPackageKg") instanceof Number wp2 ? wp2.doubleValue() : 10.0);
+        int packageCount;
+        double totalWeight;
+
+        if (hasExplicitPackageCount) {
+            packageCount = body.get("package_count") instanceof Number p1 ? p1.intValue()
+                    : ((Number) body.get("packageCount")).intValue();
+            packageCount = Math.max(1, packageCount);
+            if (explicitTotalWeight > 0) {
+                totalWeight = explicitTotalWeight;
+                if (!hasExplicitWeightPerPkg) {
+                    weightPerPackage = Math.round((totalWeight / packageCount) * 100.0) / 100.0;
+                }
+            } else {
+                totalWeight = Math.max(1.0, packageCount * weightPerPackage);
+            }
+        } else if (explicitTotalWeight > 0) {
+            totalWeight = explicitTotalWeight;
+            if (!hasExplicitWeightPerPkg) {
+                weightPerPackage = totalWeight >= 10.0 ? 10.0 : totalWeight;
+            }
+            packageCount = Math.max(1, (int) Math.round(totalWeight / Math.max(0.1, weightPerPackage)));
+            weightPerPackage = Math.round((totalWeight / packageCount) * 100.0) / 100.0;
+        } else {
+            packageCount = 10;
+            weightPerPackage = 10.0;
+            totalWeight = 100.0;
+        }
+
         String packageUnit = String.valueOf(
                 body.getOrDefault("package_unit", body.getOrDefault("packageUnit", "Thùng carton tiêu chuẩn")));
         int unitsPerPackage = body.get("units_per_package") instanceof Number up1 ? up1.intValue()
-                : (body.get("unitsPerPackage") instanceof Number up2 ? up2.intValue() : 20);
-
-        double totalWeight = body.get("total_weight_kg") instanceof Number tw1 ? tw1.doubleValue()
-                : (body.get("totalWeightKg") instanceof Number tw2 ? tw2.doubleValue()
-                        : (body.get("weightKg") instanceof Number w1 ? w1.doubleValue()
-                                : (body.get("weight_kg") instanceof Number w2 ? w2.doubleValue()
-                                        : packageCount * weightPerPackage)));
-
-        if (totalWeight < 100.0) {
-            totalWeight = Math.max(100.0, packageCount * weightPerPackage);
-        }
-        if (totalWeight < 100.0)
-            totalWeight = 500.0;
+                : (body.get("unitsPerPackage") instanceof Number up2 ? up2.intValue()
+                        : Math.max(1, (int) Math.round(weightPerPackage / 0.5)));
 
         int unitCount = body.get("unit_count") instanceof Number n1 ? n1.intValue()
-                : (body.get("unitCount") instanceof Number n2 ? n2.intValue() : packageCount * unitsPerPackage);
-        double weightKg = totalWeight > 0 ? Math.max(0.1, totalWeight / unitCount)
+                : (body.get("unitCount") instanceof Number n2 ? n2.intValue()
+                        : Math.max(1, packageCount * unitsPerPackage));
+        double weightKg = totalWeight > 0 ? Math.max(0.1, Math.round((totalWeight / unitCount) * 100.0) / 100.0)
                 : (body.get("unit_weight_kg") instanceof Number u1 ? u1.doubleValue()
                         : (body.get("unitWeightKg") instanceof Number u2 ? u2.doubleValue() : 0.5));
-        double price = body.get("unit_price") instanceof Number p1 ? p1.doubleValue()
-                : (body.get("unitPrice") instanceof Number p2 ? p2.doubleValue() : 65000.0);
-        String vehiclePlate = String.valueOf(body.getOrDefault("transportVehiclePlate",
-                body.getOrDefault("vehicle_plate", body.getOrDefault("vehiclePlate", "")))).trim();
+        double price = body.get("unit_price") instanceof Number p1 && p1.doubleValue() > 0 ? p1.doubleValue()
+                : (body.get("unitPrice") instanceof Number p2 && p2.doubleValue() > 0 ? p2.doubleValue() : 0.0);
+        String vehiclePlate = safeTrimFirst(body, "", "transportVehiclePlate", "vehicle_plate", "vehiclePlate").toUpperCase();
+        String destinationStore = safeTrimFirst(body, "Co.opmart Huỳnh Tấn Phát (Quận 7)", "destinationStore", "destination_store");
+        double explicitDistanceKm = body.get("distanceKm") instanceof Number d1 ? d1.doubleValue()
+                : (body.get("distance_km") instanceof Number d2 ? d2.doubleValue() : 0.0);
+
+        Authentication createAuth = SecurityContextHolder.getContext().getAuthentication();
+        String requestedCreator = safeTrimFirst(body, "", "createdBy", "created_by", "producerUsername", "producer_username");
+        String creatorUsername = "";
+        if (isAuthenticated(createAuth) && !isAdmin(createAuth)) {
+            creatorUsername = createAuth.getName();
+            com.smartchain.entity.User callerUser = userRepository.findByUsernameIgnoreCase(creatorUsername).orElse(null);
+            if (callerUser != null && callerUser.getAssignedEntity() != null && !callerUser.getAssignedEntity().isBlank()) {
+                farmName = callerUser.getAssignedEntity().trim();
+            }
+        } else {
+            com.smartchain.entity.User resolvedProducer = findActiveProducerByUsernameOrFarm(requestedCreator, farmName);
+            if (!requestedCreator.isEmpty() && !"admin".equalsIgnoreCase(requestedCreator) && resolvedProducer == null) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "INVALID_PRODUCER",
+                        "message", "Tài khoản nông trại [" + requestedCreator + "] không tồn tại hoặc không có vai trò PRODUCER đang hoạt động!"));
+            }
+            if (resolvedProducer != null) {
+                creatorUsername = resolvedProducer.getUsername();
+                if (resolvedProducer.getAssignedEntity() != null && !resolvedProducer.getAssignedEntity().isBlank()) {
+                    farmName = resolvedProducer.getAssignedEntity().trim();
+                }
+            } else if (!batchCode.startsWith("LOT-TEST-")) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "PRODUCER_NOT_FOUND",
+                        "message", "Cơ sở sản xuất / Nông trại [" + farmName + "] chưa được cấp phát tài khoản PRODUCER trong hệ thống. Vui lòng chọn đúng đơn vị đã đăng ký!"));
+            } else if (isAuthenticated(createAuth)) {
+                creatorUsername = createAuth.getName();
+            }
+        }
 
         FoodBatchDocument doc = new FoodBatchDocument();
         doc.setBatchCode(batchCode);
@@ -151,6 +517,7 @@ public class SupplyChainWorkflowController {
         doc.setProductName(productName);
         doc.setCategory(category);
         doc.setFarmName(farmName);
+        doc.setCreatedBy(creatorUsername);
         doc.setHarvestDate(Instant.now());
         doc.setStatus(vehiclePlate.isEmpty() ? "CREATED" : "READY_FOR_PICKUP");
         doc.setPackageCount(packageCount);
@@ -163,16 +530,42 @@ public class SupplyChainWorkflowController {
         doc.setUnitPrice(price);
 
         doc.getTransportJourney().put("vehicle_plate", vehiclePlate);
+        String effectiveDestStore = destinationStore.isEmpty() ? "Co.opmart Huỳnh Tấn Phát (Quận 7)" : destinationStore;
+        doc.getTransportJourney().put("destination_store", effectiveDestStore);
+        if (body.get("originCoords") instanceof List<?> oc && oc.size() >= 2) {
+            doc.getTransportJourney().put("origin_coords", oc);
+        } else if (body.get("origin_coords") instanceof List<?> oc2 && oc2.size() >= 2) {
+            doc.getTransportJourney().put("origin_coords", oc2);
+        } else {
+            double[] fCoords = resolveOriginCoords(farmName);
+            doc.getTransportJourney().put("origin_coords", List.of(fCoords[0], fCoords[1]));
+        }
+        if (body.get("destCoords") instanceof List<?> dc && dc.size() >= 2) {
+            doc.getTransportJourney().put("dest_coords", dc);
+        } else if (body.get("dest_coords") instanceof List<?> dc2 && dc2.size() >= 2) {
+            doc.getTransportJourney().put("dest_coords", dc2);
+        } else {
+            double[] dCoords = resolveDestCoords(effectiveDestStore);
+            doc.getTransportJourney().put("dest_coords", List.of(dCoords[0], dCoords[1]));
+        }
+        int initialDistanceKm = explicitDistanceKm > 0
+                ? (int) Math.max(1, Math.round(explicitDistanceKm))
+                : resolveBatchDistanceKm(doc);
+        doc.getTransportJourney().put("distance_km", initialDistanceKm);
+        doc.getTransportJourney().put("route", resolveBatchRoute(doc));
         if (!vehiclePlate.isEmpty()) {
-            String matchedDriver = userRepository.findAll().stream()
-                    .filter(u -> u.getAssignedEntity() != null
+            com.smartchain.entity.User matchedUser = userRepository.findAll().stream()
+                    .filter(u -> Boolean.TRUE.equals(u.getIsActive())
+                            && u.getRole() != null && "LOGISTICS_DRIVER".equalsIgnoreCase(u.getRole().getRoleName())
+                            && u.getAssignedEntity() != null
                             && u.getAssignedEntity().toUpperCase().contains(vehiclePlate.toUpperCase()))
-                    .map(com.smartchain.entity.User::getFullName)
                     .findFirst()
-                    .orElse("");
-            doc.getTransportJourney().put("driver_name", matchedDriver);
+                    .orElse(null);
+            doc.getTransportJourney().put("driver_name", matchedUser != null ? matchedUser.getFullName() : "");
+            doc.getTransportJourney().put("driver_username", matchedUser != null ? matchedUser.getUsername() : "");
         } else {
             doc.getTransportJourney().put("driver_name", "");
+            doc.getTransportJourney().put("driver_username", "");
         }
 
         if (body.get("standards") instanceof List<?> stds) {
@@ -187,19 +580,21 @@ public class SupplyChainWorkflowController {
         if (body.get("cultivation_details") instanceof Map<?, ?> cult) {
             doc.setCultivationDetails((Map<String, Object>) cult);
         }
+        Map<String, Object> rawDyn = null;
         if (body.get("dynamic_attributes") instanceof Map<?, ?> dyn) {
-            doc.setDynamicAttributes((Map<String, Object>) dyn);
+            rawDyn = (Map<String, Object>) dyn;
         } else if (body.get("dynamicAttributes") instanceof Map<?, ?> dyn2) {
-            doc.setDynamicAttributes((Map<String, Object>) dyn2);
+            rawDyn = (Map<String, Object>) dyn2;
         } else if (body.get("polymorphicMetadata") instanceof Map<?, ?> poly) {
-            doc.setDynamicAttributes((Map<String, Object>) poly);
+            rawDyn = (Map<String, Object>) poly;
+        }
+        if (rawDyn != null) {
+            doc.setDynamicAttributes(sanitizePolymorphicAttributes(category, rawDyn));
         }
 
+        List<FoodBatchDocument.ItemQrSerial> items = blockchainService.appendItemQrSerialsOnBatch(doc, 5, weightKg, price);
         blockchainService.saveFoodBatch(doc);
-        List<FoodBatchDocument.ItemQrSerial> items = blockchainService.generateItemQrSerials(batchCode, 5, weightKg,
-                price);
 
-        // Đúc Khối Genesis #0 trên Sổ cái Blockchain
         BlockchainBlock genesisBlock = blockchainService.mintBlock(
                 batchCode,
                 "GENESIS_BATCH_CREATED",
@@ -210,19 +605,19 @@ public class SupplyChainWorkflowController {
                         "productName", productName,
                         "category", category,
                         "unitCount", unitCount,
+                        "packageCount", packageCount,
+                        "totalWeightKg", totalWeight,
+                        "unitPrice", price,
                         "dynamicAttributes", doc.getDynamicAttributes(),
                         "cultivationDetails", doc.getCultivationDetails()),
                 List.of("GENESIS|" + batchCode + "|" + Instant.now()));
 
-        // Ghi nhận nút Nông trại & Lô hàng vào Đồ thị Neo4j
         neo4jService.upsertBatchToGraph(
                 batchCode, productName, category, farmName, vehiclePlate,
                 Collections.emptyList(),
                 Collections.emptyList(),
                 items.stream().map(FoodBatchDocument.ItemQrSerial::getSerialCode).collect(Collectors.toList()));
 
-        // Phát sự kiện đồng bộ toàn hệ thống qua WebSocket để Admin, Tài xế, Quản lý lô
-        // thấy ngay lập tức
         Map<String, Object> wsPayload = new LinkedHashMap<>();
         wsPayload.put("batchCode", batchCode);
         wsPayload.put("status", doc.getStatus());
@@ -251,77 +646,318 @@ public class SupplyChainWorkflowController {
         }
         FoodBatchDocument doc = batchOpt.get();
 
+        String currentSt = doc.getStatus() != null ? doc.getStatus().trim().toUpperCase() : "CREATED";
+        if (!"CREATED".equals(currentSt) && !"ASSIGNED_PENDING".equals(currentSt)
+                && !"READY_FOR_PICKUP".equals(currentSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "BATCH_LIFECYCLE_LOCKED",
+                    "message", "Lô hàng " + batchCode + " đang ở trạng thái " + formatStatusVi(currentSt)
+                            + ", đã khóa chỉnh sửa thông tin gốc sau khi xuất bến để bảo toàn sổ cái Blockchain!"));
+        }
+
+        Authentication callerAuth = SecurityContextHolder.getContext().getAuthentication();
+        boolean callerIsAdmin = callerAuth != null && callerAuth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+        boolean callerIsProducer = callerAuth != null && callerAuth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_PRODUCER".equals(a.getAuthority()) || "PRODUCER".equals(a.getAuthority()));
+        if (callerIsProducer && !callerIsAdmin) {
+            String uname = callerAuth.getName() != null ? callerAuth.getName().trim().toLowerCase() : "";
+            String owner = doc.getCreatedBy() != null ? doc.getCreatedBy().trim().toLowerCase() : "";
+            if (!owner.isEmpty() && !owner.equals(uname)) {
+                return ResponseEntity.status(403).body(Map.of(
+                        "error", "ACCESS_DENIED",
+                        "message", "Bạn không có quyền chỉnh sửa lô hàng thuộc nông trại khác!"));
+            }
+        }
+
+        boolean categoryChanged = false;
         if (body.containsKey("productName") || body.containsKey("product_name")) {
-            String pName = String.valueOf(body.getOrDefault("productName", body.get("product_name"))).trim();
+            String pName = safeTrimFirst(body, "", "productName", "product_name");
             if (!pName.isEmpty())
                 doc.setProductName(pName);
         }
         if (body.containsKey("category") || body.containsKey("categoryCode")) {
-            String cat = String.valueOf(body.getOrDefault("category", body.get("categoryCode"))).trim().toUpperCase();
-            if (!cat.isEmpty())
-                doc.setCategory(cat);
+            String cat = safeTrimFirst(body, "", "category", "categoryCode").toUpperCase();
+            if (!cat.isEmpty()) {
+                String normCat = MqttIngestionService.normalizeCategoryAlias(cat);
+                if (!normCat.equalsIgnoreCase(doc.getCategory())) {
+                    categoryChanged = true;
+                }
+                doc.setCategory(normCat);
+            }
         }
-        if (body.containsKey("farmName") || body.containsKey("farmOrigin") || body.containsKey("farm_name")) {
-            String fName = String
-                    .valueOf(body.getOrDefault("farmName", body.getOrDefault("farmOrigin", body.get("farm_name"))))
-                    .trim();
-            if (!fName.isEmpty())
-                doc.setFarmName(fName);
+        boolean farmChanged = false;
+        boolean destChanged = false;
+        double prevTotalWeight = doc.getTotalWeightKg() != null ? doc.getTotalWeightKg() : 0.0;
+        double prevWeightPerPkg = doc.getWeightPerPackageKg() != null ? doc.getWeightPerPackageKg() : 0.0;
+        int prevPkgCount = doc.getPackageCount() != null ? doc.getPackageCount() : 0;
+
+        if (callerIsProducer && !callerIsAdmin) {
+            String callerUname = callerAuth.getName() != null ? callerAuth.getName().trim() : "";
+            com.smartchain.entity.User producerUser = userRepository.findByUsernameIgnoreCase(callerUname).orElse(null);
+            if (producerUser != null && producerUser.getAssignedEntity() != null && !producerUser.getAssignedEntity().isBlank()) {
+                String canonicalFarm = producerUser.getAssignedEntity().trim();
+                if (!canonicalFarm.equals(doc.getFarmName())) {
+                    doc.setFarmName(canonicalFarm);
+                    farmChanged = true;
+                }
+            }
+        } else if (body.containsKey("createdBy") || body.containsKey("created_by")
+                || body.containsKey("producerUsername") || body.containsKey("producer_username")
+                || body.containsKey("farmName") || body.containsKey("farmOrigin") || body.containsKey("farm_name")) {
+            String reqCreator = safeTrimFirst(body, "", "createdBy", "created_by", "producerUsername", "producer_username");
+            String fName = safeTrimFirst(body, "", "farmName", "farmOrigin", "farm_name");
+            if (!reqCreator.isEmpty() || !fName.isEmpty()) {
+                com.smartchain.entity.User resolvedProducer = findActiveProducerByUsernameOrFarm(reqCreator, fName);
+                if (resolvedProducer != null) {
+                    if (!resolvedProducer.getUsername().equalsIgnoreCase(doc.getCreatedBy())) {
+                        doc.setCreatedBy(resolvedProducer.getUsername());
+                    }
+                    if (resolvedProducer.getAssignedEntity() != null && !resolvedProducer.getAssignedEntity().isBlank()
+                            && !resolvedProducer.getAssignedEntity().trim().equals(doc.getFarmName())) {
+                        doc.setFarmName(resolvedProducer.getAssignedEntity().trim());
+                        farmChanged = true;
+                    }
+                } else if (!batchCode.startsWith("LOT-TEST-")) {
+                    return ResponseEntity.badRequest().body(Map.of(
+                            "status", "ERROR",
+                            "error", "PRODUCER_NOT_FOUND",
+                            "message", "Không thể gán nơi xuất xứ [" + (!fName.isEmpty() ? fName : reqCreator) + "] chưa có tài khoản PRODUCER hợp lệ trong hệ thống!"));
+                } else if (!fName.isEmpty() && !fName.equals(doc.getFarmName())) {
+                    doc.setFarmName(fName);
+                    farmChanged = true;
+                }
+            }
         }
-        if (body.get("packageCount") instanceof Number pc)
+        if (body.containsKey("destinationStore") || body.containsKey("destination_store")) {
+            String dest = safeTrimFirst(body, "", "destinationStore", "destination_store");
+            if (!dest.isEmpty()) {
+                Object oldDest = doc.getTransportJourney().get("destination_store");
+                if (!dest.equals(oldDest != null ? String.valueOf(oldDest) : "")) {
+                    doc.getTransportJourney().put("destination_store", dest);
+                    destChanged = true;
+                }
+            }
+        }
+        for (String numKey : List.of("packageCount", "package_count", "weightPerPackageKg", "weight_per_package_kg",
+                "unitsPerPackage", "units_per_package", "totalWeightKg", "total_weight_kg", "weightKg",
+                "unitCount", "unit_count")) {
+            if (body.get(numKey) instanceof Number nv && nv.doubleValue() <= 0) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "INVALID_QUANTITY",
+                        "message", "Trường " + numKey + " phải > 0!"));
+            }
+        }
+        if ((body.get("unitPrice") instanceof Number upChk && upChk.doubleValue() < 0)
+                || (body.get("unit_price") instanceof Number upChk2 && upChk2.doubleValue() < 0)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_PRICE",
+                    "message", "Đơn giá sản phẩm không được âm!"));
+        }
+        boolean packagingUpdated = false;
+        boolean unitCountUpdated = false;
+        if (body.get("packageCount") instanceof Number pc && pc.intValue() > 0) {
             doc.setPackageCount(pc.intValue());
-        else if (body.get("package_count") instanceof Number pc2)
+            packagingUpdated = true;
+        } else if (body.get("package_count") instanceof Number pc2 && pc2.intValue() > 0) {
             doc.setPackageCount(pc2.intValue());
+            packagingUpdated = true;
+        }
 
-        if (body.get("weightPerPackageKg") instanceof Number wp)
+        if (body.get("weightPerPackageKg") instanceof Number wp && wp.doubleValue() > 0) {
             doc.setWeightPerPackageKg(wp.doubleValue());
-        else if (body.get("weight_per_package_kg") instanceof Number wp2)
+            packagingUpdated = true;
+        } else if (body.get("weight_per_package_kg") instanceof Number wp2 && wp2.doubleValue() > 0) {
             doc.setWeightPerPackageKg(wp2.doubleValue());
+            packagingUpdated = true;
+        }
 
-        if (body.containsKey("packageUnit"))
-            doc.setPackageUnit(String.valueOf(body.get("packageUnit")).trim());
-        else if (body.containsKey("package_unit"))
-            doc.setPackageUnit(String.valueOf(body.get("package_unit")).trim());
+        if (body.get("unitsPerPackage") instanceof Number upp && upp.intValue() > 0) {
+            doc.setUnitsPerPackage(upp.intValue());
+            packagingUpdated = true;
+        } else if (body.get("units_per_package") instanceof Number upp2 && upp2.intValue() > 0) {
+            doc.setUnitsPerPackage(upp2.intValue());
+            packagingUpdated = true;
+        }
+
+        String pUnit = safeTrimFirst(body, "", "packageUnit", "package_unit");
+        if (!pUnit.isEmpty()) {
+            doc.setPackageUnit(pUnit);
+        }
 
         if (body.get("totalWeightKg") instanceof Number tw && tw.doubleValue() > 0) {
-            doc.setTotalWeightKg(Math.max(100.0, tw.doubleValue()));
+            doc.setTotalWeightKg(tw.doubleValue());
+            packagingUpdated = true;
         } else if (body.get("total_weight_kg") instanceof Number tw2 && tw2.doubleValue() > 0) {
-            doc.setTotalWeightKg(Math.max(100.0, tw2.doubleValue()));
+            doc.setTotalWeightKg(tw2.doubleValue());
+            packagingUpdated = true;
         } else if (body.get("weightKg") instanceof Number wKg && wKg.doubleValue() > 0) {
-            doc.setTotalWeightKg(Math.max(100.0, wKg.doubleValue()));
-            int units = doc.getUnitCount() != null && doc.getUnitCount() > 0 ? doc.getUnitCount() : 100;
-            doc.setUnitWeightKg(Math.round((doc.getTotalWeightKg() / units) * 100.0) / 100.0);
+            doc.setTotalWeightKg(wKg.doubleValue());
+            packagingUpdated = true;
+        } else if (packagingUpdated && doc.getPackageCount() != null && doc.getWeightPerPackageKg() != null) {
+            doc.setTotalWeightKg(doc.getPackageCount() * doc.getWeightPerPackageKg());
+        }
+
+        if (body.get("unitCount") instanceof Number uc && uc.intValue() > 0) {
+            doc.setUnitCount(uc.intValue());
+            unitCountUpdated = true;
+        } else if (body.get("unit_count") instanceof Number uc2 && uc2.intValue() > 0) {
+            doc.setUnitCount(uc2.intValue());
+            unitCountUpdated = true;
+        } else if (packagingUpdated && doc.getPackageCount() != null && doc.getPackageCount() > 0) {
+            int upp = doc.getUnitsPerPackage() != null && doc.getUnitsPerPackage() > 0 ? doc.getUnitsPerPackage() : 20;
+            doc.setUnitCount(doc.getPackageCount() * upp);
+            unitCountUpdated = true;
+        }
+
+        if (packagingUpdated && doc.getPackageCount() != null && doc.getPackageCount() > 0) {
+            double curTotal = doc.getTotalWeightKg() != null ? doc.getTotalWeightKg() : 0.0;
+            double curWpp = doc.getWeightPerPackageKg() != null ? doc.getWeightPerPackageKg() : 0.0;
+            boolean totalWeightModified = Math.abs(curTotal - prevTotalWeight) > 0.01;
+            boolean pkgDimsModified = doc.getPackageCount() != prevPkgCount || Math.abs(curWpp - prevWeightPerPkg) > 0.01;
+            if (curTotal > 0 && Math.abs(doc.getPackageCount() * curWpp - curTotal) > 0.05) {
+                if (totalWeightModified && !pkgDimsModified) {
+                    doc.setWeightPerPackageKg(Math.round((curTotal / doc.getPackageCount()) * 100.0) / 100.0);
+                } else if (curWpp > 0) {
+                    doc.setTotalWeightKg(Math.round((doc.getPackageCount() * curWpp) * 100.0) / 100.0);
+                }
+            }
+        }
+        if ((packagingUpdated || unitCountUpdated) && doc.getTotalWeightKg() != null && doc.getTotalWeightKg() > 0
+                && doc.getUnitCount() != null && doc.getUnitCount() > 0) {
+            doc.setUnitWeightKg(
+                    Math.max(0.05, Math.round((doc.getTotalWeightKg() / doc.getUnitCount()) * 100.0) / 100.0));
+        }
+
+        if (body.get("unitPrice") instanceof Number up && up.doubleValue() > 0) {
+            doc.setUnitPrice(up.doubleValue());
+        } else if (body.get("unit_price") instanceof Number up2 && up2.doubleValue() > 0) {
+            doc.setUnitPrice(up2.doubleValue());
+        }
+
+        if (doc.getItemQrSerials() != null) {
+            for (FoodBatchDocument.ItemQrSerial item : doc.getItemQrSerials()) {
+                String itSt = item.getStatus() != null ? item.getStatus().toUpperCase() : "";
+                boolean isSoldOrVoid = itSt.contains("SOLD") || itSt.contains("VOID");
+                if (!isSoldOrVoid && !itSt.contains("RECALL")) {
+                    if (doc.getUnitPrice() != null && doc.getUnitPrice() > 0) {
+                        item.setPrice(doc.getUnitPrice());
+                    }
+                    if (doc.getUnitWeightKg() != null && doc.getUnitWeightKg() > 0) {
+                        item.setWeightKg(doc.getUnitWeightKg());
+                    }
+                }
+            }
         }
         if (body.containsKey("vehiclePlate") || body.containsKey("transportVehiclePlate")) {
-            String plate = String.valueOf(body.getOrDefault("vehiclePlate", body.get("transportVehiclePlate"))).trim()
-                    .toUpperCase();
+            String plate = safeTrimFirst(body, "", "vehiclePlate", "transportVehiclePlate").toUpperCase();
             doc.getTransportJourney().put("vehicle_plate", plate);
             if (plate.isEmpty()) {
                 doc.getTransportJourney().put("driver_name", "");
+                doc.getTransportJourney().put("driver_username", "");
+                doc.getTransportJourney().put("iot_device_id", "");
                 if ("READY_FOR_PICKUP".equals(doc.getStatus()) || "ASSIGNED_PENDING".equals(doc.getStatus())) {
                     doc.setStatus("CREATED");
+                    doc.getTransportJourney().put("status", "CREATED");
                 }
+                neo4jService.detachVehicleAndDeliveryEdges(batchCode);
             } else {
-                String matchedDriver = userRepository.findAll().stream()
-                        .filter(u -> u.getAssignedEntity() != null
+                com.smartchain.entity.User matchedUser = userRepository.findAll().stream()
+                        .filter(u -> Boolean.TRUE.equals(u.getIsActive())
+                                && u.getRole() != null && "LOGISTICS_DRIVER".equalsIgnoreCase(u.getRole().getRoleName())
+                                && u.getAssignedEntity() != null
                                 && u.getAssignedEntity().toUpperCase().contains(plate))
-                        .map(com.smartchain.entity.User::getFullName)
                         .findFirst()
-                        .orElse(String.valueOf(doc.getTransportJourney().getOrDefault("driver_name", "")));
+                        .orElse(null);
+                String matchedDriver = matchedUser != null ? matchedUser.getFullName() : "";
                 doc.getTransportJourney().put("driver_name", matchedDriver);
+                doc.getTransportJourney().put("driver_username", matchedUser != null ? matchedUser.getUsername() : "");
+                if ("CREATED".equalsIgnoreCase(doc.getStatus())) {
+                    doc.setStatus("READY_FOR_PICKUP");
+                    doc.getTransportJourney().put("status", "READY_FOR_PICKUP");
+                }
             }
         }
+        if (farmChanged || doc.getTransportJourney().get("origin_coords") == null) {
+            double[] fCoords = resolveOriginCoords(doc.getFarmName());
+            doc.getTransportJourney().put("origin_coords", List.of(fCoords[0], fCoords[1]));
+        }
+        if (destChanged || doc.getTransportJourney().get("dest_coords") == null) {
+            String curDest = String.valueOf(doc.getTransportJourney().getOrDefault("destination_store", "Co.opmart Huỳnh Tấn Phát (Quận 7)"));
+            double[] dCoords = resolveDestCoords(curDest);
+            doc.getTransportJourney().put("dest_coords", List.of(dCoords[0], dCoords[1]));
+        }
+        double explicitUpdateDist = body.get("distanceKm") instanceof Number d1 ? d1.doubleValue()
+                : (body.get("distance_km") instanceof Number d2 ? d2.doubleValue() : 0.0);
+        int resolvedUpdateDistKm = explicitUpdateDist > 0
+                ? (int) Math.max(1, Math.round(explicitUpdateDist))
+                : ((farmChanged || destChanged) ? resolveDistanceKmByFarmLocation(doc) : resolveBatchDistanceKm(doc));
+        doc.getTransportJourney().put("distance_km", resolvedUpdateDistKm);
+        doc.getTransportJourney().put("route", resolveBatchRoute(doc));
+
         if (body.get("polymorphicMetadata") instanceof Map<?, ?> poly) {
-            doc.getDynamicAttributes().putAll((Map<String, Object>) poly);
+            doc.setDynamicAttributes(sanitizePolymorphicAttributes(doc.getCategory(), (Map<String, Object>) poly));
         } else if (body.get("dynamicAttributes") instanceof Map<?, ?> dyn) {
-            doc.getDynamicAttributes().putAll((Map<String, Object>) dyn);
+            doc.setDynamicAttributes(sanitizePolymorphicAttributes(doc.getCategory(), (Map<String, Object>) dyn));
+        } else if (categoryChanged && doc.getDynamicAttributes() != null) {
+            doc.setDynamicAttributes(sanitizePolymorphicAttributes(doc.getCategory(), doc.getDynamicAttributes()));
         }
 
         blockchainService.saveFoodBatch(doc);
+
+        String updatedPlate = String.valueOf(doc.getTransportJourney().getOrDefault("vehicle_plate", ""));
+        neo4jService.upsertBatchToGraph(
+                batchCode,
+                doc.getProductName(),
+                doc.getCategory(),
+                doc.getFarmName(),
+                updatedPlate,
+                null,
+                null,
+                doc.getItemQrSerials().stream().map(FoodBatchDocument.ItemQrSerial::getSerialCode)
+                        .collect(Collectors.toList()));
+
+        String editorName = doc.getFarmName();
+        String editorRole = "PRODUCER";
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && auth.isAuthenticated() && !"anonymousUser".equalsIgnoreCase(auth.getName())) {
+            editorName = auth.getName();
+            boolean isAdmin = auth.getAuthorities().stream()
+                    .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+            if (isAdmin)
+                editorRole = "ADMIN";
+        }
+        Map<String, Object> updatePayload = new LinkedHashMap<>();
+        updatePayload.put("action", "METADATA_UPDATED");
+        updatePayload.put("productName", doc.getProductName());
+        updatePayload.put("category", doc.getCategory());
+        updatePayload.put("farmName", doc.getFarmName());
+        updatePayload.put("packageCount", doc.getPackageCount());
+        updatePayload.put("totalWeightKg", doc.getTotalWeightKg());
+        updatePayload.put("unitCount", doc.getUnitCount());
+        updatePayload.put("unitPrice", doc.getUnitPrice());
+        updatePayload.put("vehiclePlate", updatedPlate);
+        blockchainService.mintBlock(
+                batchCode,
+                "BATCH_METADATA_UPDATED",
+                editorName,
+                editorRole,
+                updatePayload,
+                List.of("UPDATE|" + batchCode + "|" + Instant.now()));
+
+        messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
+                "batchCode", batchCode,
+                "status", doc.getStatus(),
+                "event", "BATCH_UPDATED",
+                "timestamp", Instant.now().toString()));
+
         return ResponseEntity.ok(Map.of(
                 "status", "UPDATED",
                 "batchCode", batchCode,
-                "message", "Đã cập nhật thông tin lô hàng " + batchCode + " thành công!",
+                "message", "Đã cập nhật thông tin lô hàng " + batchCode + " và đồng bộ Neo4j/Blockchain thành công!",
                 "batch", doc));
     }
 
@@ -333,30 +969,55 @@ public class SupplyChainWorkflowController {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
-        int count = body != null && body.containsKey("itemCount")
-                ? ((Number) body.get("itemCount")).intValue()
-                : (body != null && body.containsKey("count") ? ((Number) body.get("count")).intValue() : 5);
-        double weight = body != null && body.containsKey("weightKg")
-                ? ((Number) body.get("weightKg")).doubleValue()
+        Authentication qrAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(qrAuth, "PRODUCER") && !isAdmin(qrAuth) && !isProducerOwner(qrAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "ACCESS_DENIED",
+                    "message", "Bạn không có quyền cấp thêm tem QR cho lô hàng thuộc nông trại khác!"));
+        }
+        String batchStatusUpper = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (batchStatusUpper.contains("RECALL") || "QC_REJECTED".equals(batchStatusUpper)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "BATCH_RECALLED",
+                    "message", "Lô hàng " + batchCode + " đã bị thu hồi hoặc từ chối KCS, không thể cấp thêm tem QR!"));
+        }
+        int count = body != null && body.get("quantity") instanceof Number q
+                ? q.intValue()
+                : (body != null && body.get("itemCount") instanceof Number ic
+                        ? ic.intValue()
+                        : (body != null && body.get("count") instanceof Number c ? c.intValue() : 5));
+        count = Math.max(1, Math.min(200, count));
+        double weight = body != null && body.get("weightKg") instanceof Number w
+                ? w.doubleValue()
                 : (batch.getUnitWeightKg() != null ? batch.getUnitWeightKg() : 0.5);
-        double price = body != null && body.containsKey("price")
-                ? ((Number) body.get("price")).doubleValue()
-                : (batch.getUnitPrice() != null ? batch.getUnitPrice() : 65000.0);
+        double price = body != null && body.get("price") instanceof Number p && p.doubleValue() > 0
+                ? p.doubleValue()
+                : (batch.getUnitPrice() != null && batch.getUnitPrice() > 0 ? batch.getUnitPrice()
+                        : resolveDefaultCategoryPrice(batch.getCategory()));
 
-        List<FoodBatchDocument.ItemQrSerial> newItems = blockchainService.generateItemQrSerials(batchCode, count,
-                weight, price);
+        List<FoodBatchDocument.ItemQrSerial> newItems = blockchainService.appendItemQrSerialsOnBatch(batch, count, weight, price);
+        if ("SOLD".equalsIgnoreCase(batch.getStatus())) {
+            batch.setStatus("ON_SHELF");
+            newItems.forEach(it -> it.setStatus("ON_SHELF"));
+            double remHours = batch.getShelfAllocation() != null
+                    && batch.getShelfAllocation().get("remaining_hours") instanceof Number rh
+                            ? rh.doubleValue()
+                            : 24.0;
+            redisService.updateFefoPriorityQueue(batch.getCategory(), batchCode, remHours);
+        }
         blockchainService.saveFoodBatch(batch);
 
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("batchCode", batchCode);
         response.put("batchQrCode", batch.getBatchQrCode());
         response.put("generatedCount", newItems.size());
+        response.put("total_items", newItems.size());
         response.put("items", newItems);
         response.put("batch", batch);
         return ResponseEntity.ok(response);
     }
 
-    // Phase 2 & 3: Logistics Telemetry & OTA Sync
     @GetMapping("/driver/trips")
     public ResponseEntity<?> getDriverTrips(
             @RequestParam(value = "vehiclePlate", required = false) String vehiclePlate) {
@@ -365,122 +1026,191 @@ public class SupplyChainWorkflowController {
         boolean filterByPlate = vehiclePlate != null && !vehiclePlate.isEmpty()
                 && !vehiclePlate.equalsIgnoreCase("all");
 
+        Authentication preAuth = SecurityContextHolder.getContext().getAuthentication();
+        boolean preCallerIsDriver = preAuth != null && preAuth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_LOGISTICS_DRIVER".equals(a.getAuthority()) || "LOGISTICS_DRIVER".equals(a.getAuthority()))
+                && preAuth.getAuthorities().stream().noneMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+        String callerDrvPlate = "";
+        String callerDrvUser = preAuth != null && preAuth.getName() != null ? preAuth.getName().trim().toLowerCase() : "";
+        if (preCallerIsDriver && !callerDrvUser.isEmpty()) {
+            com.smartchain.entity.User drvUser = userRepository.findByUsernameIgnoreCase(callerDrvUser).orElse(null);
+            if (drvUser != null && drvUser.getAssignedEntity() != null) {
+                callerDrvPlate = drvUser.getAssignedEntity().replaceAll("^Xe[^0-9A-Z]*", "").trim().toUpperCase();
+            }
+            if (filterByPlate) {
+                String reqP = vehiclePlate.trim().toUpperCase();
+                if (callerDrvPlate.isEmpty() || (!callerDrvPlate.equalsIgnoreCase(reqP) && !reqP.contains(callerDrvPlate))) {
+                    return ResponseEntity.status(403).body(Map.of(
+                            "error", "ACCESS_DENIED",
+                            "message", "Tài xế chỉ được xem chuyến xe của chính phương tiện được cấp phép (" + callerDrvPlate + ")!"));
+                }
+            }
+        }
+        final String effectiveDriverPlate = filterByPlate ? vehiclePlate.trim().toUpperCase() : callerDrvPlate;
+
         FoodBatchDocument activeBatch = allBatches.stream()
                 .filter(b -> {
-                    String v = String.valueOf(b.getTransportJourney().getOrDefault("vehicle_plate", ""));
-                    if (filterByPlate) {
-                        return (v.contains(vehiclePlate) || "LOT-VEG-2026-001".equals(b.getBatchCode()))
-                                && !"SOLD".equalsIgnoreCase(b.getStatus());
-                    } else {
-                        return "IN_TRANSIT".equalsIgnoreCase(b.getStatus())
-                                || "READY_FOR_PICKUP".equalsIgnoreCase(b.getStatus());
+                    String v = String.valueOf(b.getTransportJourney().getOrDefault("vehicle_plate", "")).trim().toUpperCase();
+                    String du = String.valueOf(b.getTransportJourney().getOrDefault("driver_username", "")).trim().toLowerCase();
+                    boolean statusActive = "IN_TRANSIT".equalsIgnoreCase(b.getStatus())
+                            || "READY_FOR_PICKUP".equalsIgnoreCase(b.getStatus())
+                            || (filterByPlate && "ASSIGNED_PENDING".equalsIgnoreCase(b.getStatus()))
+                            || (preCallerIsDriver && "ASSIGNED_PENDING".equalsIgnoreCase(b.getStatus()));
+                    if (!statusActive) {
+                        return false;
                     }
+                    if (!effectiveDriverPlate.isEmpty()) {
+                        return (!v.isBlank() && v.contains(effectiveDriverPlate))
+                                || (!callerDrvUser.isEmpty() && du.equals(callerDrvUser));
+                    }
+                    if (preCallerIsDriver) {
+                        return !callerDrvUser.isEmpty() && du.equals(callerDrvUser);
+                    }
+                    return "IN_TRANSIT".equalsIgnoreCase(b.getStatus())
+                            || "READY_FOR_PICKUP".equalsIgnoreCase(b.getStatus());
                 })
                 .findFirst()
-                .orElse(allBatches.isEmpty() ? null : allBatches.get(0));
+                .orElse(null);
 
         Map<String, Object> activeTrip = new LinkedHashMap<>();
         if (activeBatch != null) {
-            String vPlate = String.valueOf(activeBatch.getTransportJourney().getOrDefault("vehicle_plate",
-                    filterByPlate ? vehiclePlate : "49C-567.89"));
-            String dName = String
-                    .valueOf(activeBatch.getTransportJourney().getOrDefault("driver_name", "Lê Hoàng Nam"));
+            String vPlate = String.valueOf(activeBatch.getTransportJourney().getOrDefault("vehicle_plate", ""));
+            String dName = String.valueOf(activeBatch.getTransportJourney().getOrDefault("driver_name", ""));
+            String destStore = String.valueOf(activeBatch.getTransportJourney().getOrDefault("destination_store", ""));
+            String deviceId = String.valueOf(activeBatch.getTransportJourney().getOrDefault("iot_device_id", ""));
+            StorageProfile activeProf = activeBatch.getCategory() != null
+                    ? profileRepository.findById(MqttIngestionService.normalizeCategoryAlias(activeBatch.getCategory())).orElse(null)
+                    : null;
+            String targetTempRange = activeProf != null
+                    ? String.format(Locale.US, "%.1f°C - %.1f°C", activeProf.getMinTemp(), activeProf.getMaxTemp())
+                    : "Chưa cấu hình";
             activeTrip.put("batchCode", activeBatch.getBatchCode());
             activeTrip.put("productName", activeBatch.getProductName());
             activeTrip.put("category", activeBatch.getCategory());
             activeTrip.put("vehiclePlate", vPlate);
             activeTrip.put("driverName", dName);
             activeTrip.put("origin", activeBatch.getFarmName());
-            activeTrip.put("destination", "Siêu Thị Co.opmart Quận 7 - TP.HCM");
-            activeTrip.put("route", resolveBatchRoute(activeBatch));
+            activeTrip.put("destination", destStore.isBlank() ? "Co.opmart Huỳnh Tấn Phát (Quận 7)" : destStore);
+            activeTrip.put("route", String
+                    .valueOf(activeBatch.getTransportJourney().getOrDefault("route", resolveBatchRoute(activeBatch))));
             activeTrip.put("status", activeBatch.getStatus());
-            activeTrip.put("weightKg", activeBatch.getTotalWeightKg() != null ? activeBatch.getTotalWeightKg() : 500.0);
-            activeTrip.put("packageCount", activeBatch.getPackageCount() != null ? activeBatch.getPackageCount() : 50);
+            activeTrip.put("weightKg", activeBatch.getTotalWeightKg() != null ? activeBatch.getTotalWeightKg() : 0.0);
+            activeTrip.put("packageCount", activeBatch.getPackageCount() != null ? activeBatch.getPackageCount() : 0);
             activeTrip.put("weightPerPackageKg",
-                    activeBatch.getWeightPerPackageKg() != null ? activeBatch.getWeightPerPackageKg() : 10.0);
+                    activeBatch.getWeightPerPackageKg() != null ? activeBatch.getWeightPerPackageKg() : 0.0);
             activeTrip.put("packageUnit",
-                    activeBatch.getPackageUnit() != null ? activeBatch.getPackageUnit() : "Thùng tiêu chuẩn");
-            activeTrip.put("targetTemp", "8.0°C - 12.0°C");
+                    activeBatch.getPackageUnit() != null ? activeBatch.getPackageUnit() : "");
+            activeTrip.put("targetTemp", targetTempRange);
+            activeTrip.put("loadingConfirmedAt", activeBatch.getTransportJourney().get("loading_confirmed_at"));
+            activeTrip.put("deliveryStartedAt", activeBatch.getTransportJourney().get("delivery_started_at"));
             activeTrip.put("departedAt", activeBatch.getTransportJourney().get("departed_at"));
             activeTrip.put("arrivedAt", activeBatch.getTransportJourney().get("arrived_at"));
-            activeTrip.put("iotDeviceId", "ESP32-MULTI-01");
+            activeTrip.put("iotDeviceId", deviceId);
         }
 
-        List<Map<String, Object>> tripHistory = new ArrayList<>(dynamicCompletedTrips);
-        tripHistory.add(createTripRecord("TRIP-VN-2026-904", "LOT-FISH-2026-001", "Cá Hồi Nauy Phi Lê Tươi Sashimi",
-                "Cảng Cát Lái -> Mai Chí Thọ -> Co.opmart Quận 1 (28 km)", "14/11/2026", "03:00", "04:15 - 14/11/2026",
-                100, 1.2, "DELIVERED", "Hoàn thành bàn giao quầy tươi", "0x5c81de92ab10372ef89100234ac2b012487ef012",
-                "Phạm Tài Xế", "51D-998.12", "Siêu Thị Co.opmart Cống Quỳnh Q1"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-895", "LOT-MEAT-2026-002", "Thịt Thăn Ngoại Bò Wagyu Úc Chilled",
-                "Bến Lức -> Bình Chánh -> Co.opmart Quận 7 (48 km)", "14/11/2026", "04:00", "05:30 - 14/11/2026", 100,
-                2.1, "DELIVERED", "Hoàn thành bàn giao tủ thịt M2", "0x3e18cf902bb1479fa89012345bc7a102394ef882",
-                "Trần Văn Lái", "62C-334.55", "Siêu Thị Co.opmart Quận 7"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-881", "LOT-DAIRY-2026-005",
-                "Sữa Tươi Thanh Trùng Đà Lạt Milk 100% Nguyên Chất", "Đơn Dương (Lâm Đồng) -> QL20 -> TP.HCM (295 km)",
-                "13/11/2026", "04:30", "10:15 - 13/11/2026", 100, 3.8, "DELIVERED", "Đã hoàn thành chuyến xe",
-                "0x8fa3d492c10b771e8432a9bf88234101eef2a912", "Đặng Quốc Huy", "49C-112.33",
-                "Siêu Thị Co.opmart Quận 7"));
-        tripHistory
-                .add(createTripRecord("TRIP-VN-2026-875", "LOT-VEG-2026-000", "Dâu Tây New Zealand Canh Tác Nhà Kính",
-                        "Đà Lạt -> Bảo Lộc -> TP.HCM (308 km)", "11/11/2026", "05:00", "11:00 - 11/11/2026", 100, 4.2,
-                        "DELIVERED", "Hoàn thành bàn giao siêu thị", "0x4b72ef198a0021cfa593d8492049e382fa0129bc",
-                        "Lê Hoàng Nam", "49C-567.89", "Siêu Thị Co.opmart Quận 7"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-860", "LOT-FROZEN-2026-001",
-                "Há Cảo Tôm Thượng Hạng Cấp Đông IQF", "Nhà máy Cầu Tre -> Vành Đai Trong -> Co.opmart Gò Vấp (22 km)",
-                "10/11/2026", "06:00", "06:50 - 10/11/2026", 100, -20.5, "DELIVERED", "Hoàn thành bàn giao tủ đông F1",
-                "0x1a82ef302bb1479ea89012345bc7a102394ef331", "Võ Thành Đạt", "51C-777.99",
-                "Siêu Thị Co.opmart Quang Trung"));
-        tripHistory.add(
-                createTripRecord("TRIP-VN-2026-852", "LOT-DELI-2026-006", "Gà Quay Thảo Mộc Nguyên Con Quầy Deli Nóng",
-                        "Bếp trung tâm Thuận An -> QL13 -> Co.opmart Huỳnh Tấn Phát (38 km)", "09/11/2026", "09:30",
-                        "10:45 - 09/11/2026", 100, 68.5, "DELIVERED", "Hoàn thành bàn giao quầy Deli",
-                        "0x9923ccf321948ba57482394ef39029aab12048aa", "Hoàng Gia Bảo", "61C-889.01",
-                        "Siêu Thị Co.opmart Huỳnh Tấn Phát"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-845", "LOT-VEG-2026-015",
-                "Cà Chua Beef Hữu Cơ Đơn Dương Lâm Đồng", "Đơn Dương -> Bảo Lộc -> Dầu Giây -> TP.HCM (298 km)",
-                "08/11/2026", "04:45", "10:20 - 08/11/2026", 100, 9.6, "DELIVERED", "Hoàn thành bàn giao kệ rau A1",
-                "0x7d19ac83201948ba57482394ef39029aab120411", "Đặng Quốc Huy", "49C-112.33",
-                "Siêu Thị Co.opmart Quận 7"));
-        tripHistory
-                .add(createTripRecord("TRIP-VN-2026-839", "LOT-SEA-2026-016", "Cua Hoàng Đế Alaska Tươi Sống Nhập Khẩu",
-                        "Tân Sơn Nhất Cargo -> Hoàng Văn Thụ -> Co.opmart Quận 1 (14 km)", "07/11/2026", "02:30",
-                        "03:15 - 07/11/2026", 100, 1.1, "DELIVERED", "Hoàn thành bàn giao bể hải sản",
-                        "0x6c28bd74190837ef12983475ab90123847ef9901", "Phạm Tài Xế", "51D-998.12",
-                        "Siêu Thị Co.opmart Cống Quỳnh Q1"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-831", "LOT-MEAT-2026-017",
-                "Ức Gà Phi Lê Hữu Cơ VietGAP Bình Phước", "Chơn Thành -> QL13 -> Co.opmart Thủ Đức (85 km)",
-                "06/11/2026", "04:00", "06:10 - 06/11/2026", 100, 1.8, "DELIVERED", "Hoàn thành bàn giao tủ thịt M3",
-                "0x4e91fa82736451bc9081726354ef8901234567ab", "Hoàng Gia Bảo", "61C-889.01",
-                "Siêu Thị Co.opmart Xa Lộ Hà Nội"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-824", "LOT-DAIRY-2026-018", "Sữa Chua Hy Lạp Men Sống Cao Cấp",
-                "Long Thành -> Cao tốc LT-DG -> Co.opmart Quận 3 (42 km)", "05/11/2026", "05:15", "06:30 - 05/11/2026",
-                100, 3.5, "DELIVERED", "Hoàn thành bàn giao tủ sữa D3", "0x2b73cd9182736455ab192837465ef0192837465c",
-                "Trần Văn Lái", "62C-334.55", "Siêu Thị Co.opmart Nguyễn Đình Chiểu Q3"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-818", "LOT-VEG-2026-021", "Ớt Chuông Đà Lạt 3 Màu GlobalGAP",
-                "Đà Lạt -> QL20 -> Co.opmart Phú Mỹ Hưng (308 km)", "04/11/2026", "05:00", "10:50 - 04/11/2026", 99,
-                9.4, "DELIVERED", "Hoàn thành bàn giao siêu thị", "0x9a18bc7263548910ef28374651928374ab5612cd",
-                "Lê Hoàng Nam", "49C-567.89", "Siêu Thị Co.opmart Phú Mỹ Hưng"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-810", "LOT-FROZEN-2026-022",
-                "Chả Giò Hải Sản Cấp Đông Xuất Khẩu", "KCN Tân Bình -> Trường Chinh -> Co.opmart Tân Phú (16 km)",
-                "03/11/2026", "06:30", "07:15 - 03/11/2026", 100, -19.8, "DELIVERED", "Hoàn thành bàn giao tủ đông F2",
-                "0x8c27de6152437891ab0192837465ef8910293847", "Võ Thành Đạt", "51C-777.99",
-                "Siêu Thị Co.opmart Tân Phú"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-802", "LOT-VEG-2026-023", "Bông Cải Xanh Baby Đà Lạt Hữu Cơ",
-                "Đà Lạt -> Bảo Lộc -> Dầu Giây -> Co.opmart Quận 7 (308 km)", "02/11/2026", "04:30",
-                "10:25 - 02/11/2026", 100, 8.9, "DELIVERED", "Hoàn thành bàn giao kệ mát A2",
-                "0x3f48ab9182736450cd192837465ef81920394857", "Lê Hoàng Nam", "49C-567.89",
-                "Siêu Thị Co.opmart Quận 7"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-795", "LOT-SEA-2026-024", "Mực Ống Phú Quốc Cấp Đông Tươi",
-                "Rạch Giá -> Cao tốc Trung Lương -> Co.opmart Quận 1 (245 km)", "01/11/2026", "01:30",
-                "06:15 - 01/11/2026", 98, 0.8, "DELIVERED", "Hoàn thành bàn giao quầy hải sản",
-                "0x5d92ef8172635490ab123456789cd0192837465a", "Phạm Tài Xế", "51D-998.12",
-                "Siêu Thị Co.opmart Cống Quỳnh Q1"));
-        tripHistory.add(createTripRecord("TRIP-VN-2026-788", "LOT-MEAT-2026-025", "Sườn Non Heo Mát MEATDeli",
-                "Đức Hòa (Long An) -> Quốc Lộ 1A -> Co.opmart Bình Tân (32 km)", "31/10/2026", "04:15",
-                "05:20 - 31/10/2026", 100, 2.3, "DELIVERED", "Hoàn thành bàn giao tủ thịt M1",
-                "0x1e74bc9283746510ef918273645ab1029384756d", "Trần Văn Lái", "62C-334.55",
-                "Siêu Thị Co.opmart Bình Tân"));
+        List<Map<String, Object>> tripHistory = new ArrayList<>(blockchainService.loadDriverTrips());
+        Set<String> seenBatchCodes = tripHistory.stream()
+                .map(t -> String.valueOf(t.getOrDefault("batchCode", "")).toUpperCase())
+                .collect(Collectors.toSet());
 
+        Set<String> deliveredStatuses = Set.of("ARRIVED_AT_STORE", "DELIVERED", "QC_ACCEPTED", "ON_SHELF", "SOLD");
+        java.time.format.DateTimeFormatter dateFmt = java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy")
+                .withZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh"));
+        java.time.format.DateTimeFormatter timeFmt = java.time.format.DateTimeFormatter.ofPattern("dd/MM HH:mm:ss")
+                .withZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh"));
+
+        for (FoodBatchDocument b : allBatches) {
+            String st = b.getStatus() != null ? b.getStatus().trim().toUpperCase() : "";
+            if (!deliveredStatuses.contains(st))
+                continue;
+            if (seenBatchCodes.contains(b.getBatchCode().toUpperCase()))
+                continue;
+
+            String plate = String.valueOf(b.getTransportJourney().getOrDefault("vehicle_plate", "")).trim();
+            String driver = String.valueOf(b.getTransportJourney().getOrDefault("driver_name", "")).trim();
+            if (plate.isEmpty() && driver.isEmpty())
+                continue;
+
+            List<SensorTelemetryDto> tList = cassandraService.getTelemetryByBatch(b.getBatchCode());
+            long totalSamples = tList.size();
+            Double avgTemp = null;
+            Integer complianceScore = null;
+            if (totalSamples > 0) {
+                OptionalDouble optAvg = tList.stream()
+                        .filter(t -> t.getTemperature() != null)
+                        .mapToDouble(SensorTelemetryDto::getTemperature)
+                        .average();
+                if (optAvg.isPresent()) {
+                    avgTemp = Math.round(optAvg.getAsDouble() * 10.0) / 10.0;
+                }
+                long breachedSamples = tList.stream().filter(t -> Boolean.TRUE.equals(t.getIsBreached())).count();
+                complianceScore = (int) Math.max(0, Math.round(((totalSamples - breachedSamples) * 100.0) / totalSamples));
+            }
+
+            List<BlockchainBlock> chain = blockchainService.getChainByBatch(b.getBatchCode());
+            String txHash = chain.isEmpty() ? "" : chain.get(chain.size() - 1).getCurrentHash();
+
+            String deliveryStartedRaw = String.valueOf(b.getTransportJourney().getOrDefault("delivery_started_at", ""));
+            String departedRaw = String.valueOf(b.getTransportJourney().getOrDefault("departed_at", ""));
+            String arrivedRaw = String.valueOf(b.getTransportJourney().getOrDefault("arrived_at", ""));
+            String effectiveStartRaw = (!departedRaw.isBlank() && !"null".equalsIgnoreCase(departedRaw))
+                    ? departedRaw
+                    : deliveryStartedRaw;
+            Instant baseTs = b.getCreatedAt();
+            String tripDate = baseTs != null ? dateFmt.format(baseTs) : "—";
+            String depTime = formatInstantTimeOrRaw(effectiveStartRaw, timeFmt, baseTs);
+            String arrTime = formatInstantTimeOrRaw(arrivedRaw, timeFmt, baseTs);
+            String destStore = String.valueOf(b.getTransportJourney().getOrDefault("destination_store",
+                    b.getQcInspection().getOrDefault("supermarketName", "Co.opmart Huỳnh Tấn Phát (Quận 7)")));
+            String route = String.valueOf(b.getTransportJourney().getOrDefault("route", resolveBatchRoute(b)));
+
+            String statusText = switch (st) {
+                case "ON_SHELF" -> "Đã hoàn thành bàn giao & đang bày bán";
+                case "SOLD" -> "Đã hoàn thành bàn giao & đã bán lẻ";
+                case "QC_ACCEPTED" -> "Đã hoàn thành bàn giao & KCS duyệt đạt";
+                default -> "Đã đến cổng kho tiếp nhận, chờ KCS kiểm định";
+            };
+
+            Map<String, Object> derivedTrip = createTripRecord(
+                    "TRIP-" + b.getBatchCode().replace("LOT-", ""),
+                    b.getBatchCode(),
+                    b.getProductName(),
+                    route,
+                    tripDate,
+                    depTime,
+                    arrTime,
+                    complianceScore,
+                    avgTemp,
+                    "ARRIVED_AT_STORE",
+                    statusText,
+                    txHash,
+                    driver,
+                    plate,
+                    destStore);
+            derivedTrip.put("category", b.getCategory());
+            derivedTrip.put("loadingConfirmedAt", b.getTransportJourney().get("loading_confirmed_at"));
+            derivedTrip.put("deliveryStartedAt", deliveryStartedRaw);
+            derivedTrip.put("departedAt", departedRaw);
+            derivedTrip.put("arrivedAt", arrivedRaw);
+            tripHistory.add(derivedTrip);
+        }
+
+        Authentication tripAuth = SecurityContextHolder.getContext().getAuthentication();
+        boolean tripCallerIsDriver = tripAuth != null && tripAuth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_LOGISTICS_DRIVER".equals(a.getAuthority()) || "LOGISTICS_DRIVER".equals(a.getAuthority()))
+                && tripAuth.getAuthorities().stream().noneMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+        if (tripCallerIsDriver && !filterByPlate) {
+            String uname = tripAuth.getName() != null ? tripAuth.getName().trim().toLowerCase() : "";
+            com.smartchain.entity.User drv = userRepository.findByUsername(uname).orElse(null);
+            String drvPlate = drv != null && drv.getAssignedEntity() != null
+                    ? drv.getAssignedEntity().replaceAll("^Xe[^0-9A-Z]*", "").trim() : "";
+            if (!drvPlate.isEmpty()) {
+                final String dp = drvPlate;
+                tripHistory = tripHistory.stream()
+                        .filter(t -> dp.equalsIgnoreCase(String.valueOf(t.get("vehiclePlate")).trim()))
+                        .toList();
+            }
+        }
         if (filterByPlate) {
             final String plate = vehiclePlate.trim();
             tripHistory = tripHistory.stream()
@@ -494,32 +1224,206 @@ public class SupplyChainWorkflowController {
                 "tripHistory", tripHistory));
     }
 
+    private String formatInstantTimeOrRaw(String raw, java.time.format.DateTimeFormatter fmt, Instant fallback) {
+        if (raw == null || raw.isBlank() || "null".equalsIgnoreCase(raw)) {
+            return fallback != null ? fmt.format(fallback) : "—";
+        }
+        try {
+            return fmt.format(Instant.parse(raw));
+        } catch (Exception e) {
+            return raw;
+        }
+    }
+
+    private double resolveDefaultCategoryPrice(String category) {
+        if (category == null)
+            return 45000.0;
+        return switch (category.trim().toUpperCase()) {
+            case "FRESH_SEAFOOD" -> 320000.0;
+            case "CHILLED_MEAT" -> 165000.0;
+            case "DEEP_FROZEN" -> 89000.0;
+            case "DAIRY" -> 42000.0;
+            case "DELI_HOT" -> 149000.0;
+            default -> 45000.0;
+        };
+    }
+
+    private Map<String, Object> sanitizePolymorphicAttributes(String category, Map<String, Object> rawAttrs) {
+        if (rawAttrs == null)
+            return new LinkedHashMap<>();
+        String cat = category != null ? category.trim().toUpperCase() : "VEG_FRUIT";
+        Set<String> unrelatedKeys = new HashSet<>(Set.of(
+                "brix", "neemPpm", "ph", "tmaPpm", "lacticAcidPct", "coreTemp", "cookingTemp"));
+        switch (cat) {
+            case "VEG_FRUIT" -> {
+                unrelatedKeys.remove("brix");
+                unrelatedKeys.remove("neemPpm");
+            }
+            case "CHILLED_MEAT" -> unrelatedKeys.remove("ph");
+            case "FRESH_SEAFOOD" -> unrelatedKeys.remove("tmaPpm");
+            case "DAIRY" -> unrelatedKeys.remove("lacticAcidPct");
+            case "DEEP_FROZEN" -> unrelatedKeys.remove("coreTemp");
+            case "DELI_HOT" -> unrelatedKeys.remove("cookingTemp");
+        }
+        Map<String, Object> clean = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : rawAttrs.entrySet()) {
+            if (!unrelatedKeys.contains(entry.getKey())) {
+                clean.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return clean;
+    }
+
+    private int resolveBatchDistanceKm(FoodBatchDocument batch) {
+        if (batch == null)
+            return 0;
+        Object savedDist = batch.getTransportJourney() != null ? batch.getTransportJourney().get("distance_km") : null;
+        if (savedDist instanceof Number n && n.intValue() > 0) {
+            return n.intValue();
+        }
+        return resolveDistanceKmByFarmLocation(batch);
+    }
+
+    private double[] resolveOriginCoords(String farmName) {
+        if (farmName == null)
+            return new double[] { 11.96437, 108.45276 };
+        String fn = farmName.toLowerCase();
+        if (fn.contains("cầu đất") || fn.contains("tuyền lâm") || fn.contains("bio-fresh"))
+            return new double[] { 11.88225, 108.55748 };
+        if (fn.contains("dalatmilk") || fn.contains("tu tra") || (fn.contains("bò sữa") && fn.contains("đơn dương")))
+            return new double[] { 11.74509, 108.42655 };
+        if (fn.contains("organica") || fn.contains("đơn dương") || fn.contains("don duong") || fn.contains("organik"))
+            return new double[] { 11.76009, 108.49022 };
+        if (fn.contains("bảo lộc") || fn.contains("bao loc"))
+            return new double[] { 11.54608, 107.80950 };
+        if (fn.contains("dalat hasfarm") || fn.contains("nguyên tử lực") || fn.contains("đà lạt") || fn.contains("langbiang") || fn.contains("lâm đồng"))
+            return new double[] { 11.96437, 108.45276 };
+        if (fn.contains("nha trang") || fn.contains("vân phong") || fn.contains("vạn giã") || fn.contains("khánh hòa"))
+            return new double[] { 12.69280, 109.22360 };
+        if (fn.contains("thành đạt") || fn.contains("đắk lắk") || fn.contains("cư m'gar"))
+            return new double[] { 12.89592, 108.06965 };
+        if (fn.contains("ba mọi") || fn.contains("ninh thuận") || fn.contains("ninh phước"))
+            return new double[] { 11.56446, 108.98135 };
+        if (fn.contains("bình phước") || fn.contains("cpv") || fn.contains("chơn thành") || fn.contains("becamex"))
+            return new double[] { 11.44957, 106.64807 };
+        if (fn.contains("tây ninh") || fn.contains("baf") || fn.contains("tân châu"))
+            return new double[] { 11.55173, 106.17392 };
+        if (fn.contains("long an") || fn.contains("đức hòa") || fn.contains("tân đức") || fn.contains("bến lức") || fn.contains("meatdeli"))
+            return new double[] { 10.88407, 106.39812 };
+        if (fn.contains("lái thiêu") || fn.contains("bình dương") || fn.contains("thuận an") || fn.contains("central kitchen"))
+            return new double[] { 10.88043, 106.69864 };
+        if (fn.contains("lothamilk") || fn.contains("tam phước") || fn.contains("đồng nai") || fn.contains("long thành"))
+            return new double[] { 10.86070, 106.92749 };
+        if (fn.contains("tân phú") || fn.contains("cầu tre") || fn.contains("lương thế vinh"))
+            return new double[] { 10.76226, 106.62889 };
+        if (fn.contains("scsc") || fn.contains("tân sơn nhất") || fn.contains("tân bình"))
+            return new double[] { 10.81581, 106.66780 };
+        if (fn.contains("cái bè") || fn.contains("hòa lộc") || fn.contains("tiền giang") || fn.contains("mekong") || fn.contains("cần thơ"))
+            return new double[] { 10.33916, 106.03906 };
+        if (fn.contains("hiệp phước") || fn.contains("nhà bè"))
+            return new double[] { 10.64817, 106.74044 };
+        if (fn.contains("cát lái") || fn.contains("tân cảng") || fn.contains("biển đông"))
+            return new double[] { 10.77431, 106.77094 };
+        return new double[] { 11.96437, 108.45276 };
+    }
+
+    private double[] resolveDestCoords(String storeName) {
+        if (storeName == null)
+            return new double[] { 10.71223, 106.73630 };
+        String s = storeName.toLowerCase();
+        if (s.contains("huỳnh tấn phát"))
+            return new double[] { 10.71223, 106.73630 };
+        if (s.contains("tân phong") || s.contains("vivocity") || s.contains("phú mỹ hưng") || s.contains("nguyễn văn linh"))
+            return new double[] { 10.72994, 106.70339 };
+        if (s.contains("quang trung") || s.contains("gò vấp"))
+            return new double[] { 10.83482, 106.66401 };
+        if (s.contains("thắng lợi") || s.contains("trường chinh") || s.contains("tân phú") || s.contains("tân bình"))
+            return new double[] { 10.81805, 106.63075 };
+        if (s.contains("xa lộ hà nội") || s.contains("thủ đức") || s.contains("hiệp phú"))
+            return new double[] { 10.84823, 106.77457 };
+        if (s.contains("cống quỳnh") || s.contains("quận 1"))
+            return new double[] { 10.76745, 106.68637 };
+        if (s.contains("nguyễn đình chiểu") || s.contains("quận 3"))
+            return new double[] { 10.78124, 106.69311 };
+        return new double[] { 10.71223, 106.73630 };
+    }
+
+    private int resolveDistanceKmByFarmLocation(FoodBatchDocument batch) {
+        if (batch == null)
+            return 44;
+        String farm = batch.getFarmName() != null ? batch.getFarmName().toLowerCase() : "";
+        String dest = batch.getTransportJourney() != null
+                ? String.valueOf(batch.getTransportJourney().getOrDefault("destination_store", "")).toLowerCase()
+                : "";
+        if (farm.contains("cầu đất") || farm.contains("tuyền lâm") || farm.contains("bio-fresh"))
+            return 311;
+        if (farm.contains("dalat hasfarm") || farm.contains("đà lạt") || farm.contains("langbiang"))
+            return 301;
+        if (farm.contains("dalatmilk") || farm.contains("tu tra") || (farm.contains("bò sữa") && farm.contains("đơn dương")))
+            return 274;
+        if (farm.contains("organica") || farm.contains("đơn dương"))
+            return 282;
+        if (farm.contains("bảo lộc"))
+            return 186;
+        if (farm.contains("nha trang") || farm.contains("vân phong") || farm.contains("khánh hòa"))
+            return 445;
+        if (farm.contains("ba mọi") || farm.contains("ninh thuận") || farm.contains("ninh phước"))
+            return 309;
+        if (farm.contains("thành đạt") || farm.contains("đắk lắk") || farm.contains("cư m'gar"))
+            return 384;
+        if (farm.contains("bình phước") || farm.contains("cpv") || farm.contains("chơn thành"))
+            return (dest.contains("quang trung") || dest.contains("gò vấp")) ? 85 : 84;
+        if (farm.contains("tây ninh") || farm.contains("baf") || farm.contains("tân châu"))
+            return 111;
+        if (farm.contains("lothamilk") || farm.contains("long thành") || farm.contains("tam phước") || farm.contains("đồng nai"))
+            return (dest.contains("thủ đức") || dest.contains("xa lộ hà nội")) ? 22 : 36;
+        if (farm.contains("long an") || farm.contains("đức hòa") || farm.contains("tân đức") || farm.contains("meatdeli")) {
+            if (dest.contains("huỳnh tấn phát")) return 48;
+            if (dest.contains("nguyễn đình chiểu") || dest.contains("quận 3")) return 41;
+            return 44;
+        }
+        if (farm.contains("lái thiêu") || farm.contains("bình dương") || farm.contains("thuận an") || farm.contains("central kitchen")) {
+            if (dest.contains("huỳnh tấn phát")) return 24;
+            if (dest.contains("quang trung") || dest.contains("gò vấp")) return 11;
+            return 17;
+        }
+        if (farm.contains("cái bè") || farm.contains("hòa lộc") || farm.contains("tiền giang") || farm.contains("mekong"))
+            return 104;
+        if (farm.contains("hiệp phước") || farm.contains("nhà bè"))
+            return dest.contains("huỳnh tấn phát") ? 10 : 12;
+        if (farm.contains("cát lái") || farm.contains("tân cảng") || farm.contains("biển đông"))
+            return 11;
+        if (farm.contains("tân phú") || farm.contains("cầu tre"))
+            return (dest.contains("thắng lợi") || dest.contains("tân phú")) ? 7 : 13;
+        if (farm.contains("scsc") || farm.contains("tân sơn nhất") || farm.contains("tân bình"))
+            return (dest.contains("nguyễn đình chiểu") || dest.contains("quận 3")) ? 6 : 9;
+        return 44;
+    }
+
     private String resolveBatchRoute(FoodBatchDocument batch) {
         if (batch == null)
-            return "Đà Lạt (Lâm Đồng) -> QL20 -> Bảo Lộc -> Dầu Giây -> TP.HCM (308 km)";
-        String code = batch.getBatchCode() != null ? batch.getBatchCode().toUpperCase() : "";
-        String cat = batch.getCategory() != null ? batch.getCategory().toUpperCase() : "";
-        String name = batch.getProductName() != null ? batch.getProductName().toLowerCase() : "";
-
-        if (code.contains("FISH") || cat.contains("SEAFOOD") || name.contains("cá") || name.contains("hải sản")) {
-            return "Cảng Cát Lái -> Mai Chí Thọ -> Co.opmart Quận 1 (28 km)";
-        } else if (code.contains("MEAT") || cat.contains("MEAT") || name.contains("thịt")) {
-            return "Bến Lức (Long An) -> Bình Chánh -> Co.opmart Quận 7 (48 km)";
-        } else if (code.contains("DAIRY") || cat.contains("DAIRY") || name.contains("sữa")) {
-            return "Đơn Dương (Lâm Đồng) -> Đèo Chuối -> TP.HCM (295 km)";
-        } else if (code.contains("FROZEN") || cat.contains("FROZEN") || name.contains("đông lạnh")
-                || name.contains("cảo")) {
-            return "Nhà máy Cầu Tre (Tân Phú) -> Co.opmart Gò Vấp (22 km)";
-        } else if (code.contains("DELI") || cat.contains("COOKED") || name.contains("gà quay")
-                || name.contains("chế biến")) {
-            return "Bếp trung tâm Thuận An -> Đại lộ Bình Dương -> Co.opmart Huỳnh Tấn Phát (38 km)";
+            return "";
+        String origin = batch.getFarmName() != null && !batch.getFarmName().isBlank()
+                ? batch.getFarmName().trim()
+                : "Cơ sở sản xuất";
+        String dest = batch.getTransportJourney() != null
+                ? String.valueOf(batch.getTransportJourney().getOrDefault("destination_store", "")).trim()
+                : "";
+        if (dest.isEmpty() || "null".equalsIgnoreCase(dest)) {
+            dest = batch.getQcInspection() != null
+                    ? String.valueOf(batch.getQcInspection().getOrDefault("supermarketName", "")).trim()
+                    : "";
         }
-        return "Đà Lạt (Lâm Đồng) -> QL20 -> Bảo Lộc -> Dầu Giây -> TP.HCM (308 km)";
+        if (dest.isEmpty() || "null".equalsIgnoreCase(dest) || "Kho Tiếp Nhận Siêu Thị".equalsIgnoreCase(dest) || "Siêu Thị Co.opmart Quận 7".equalsIgnoreCase(dest)) {
+            dest = "Co.opmart Huỳnh Tấn Phát (Quận 7)";
+        }
+        int distKm = resolveBatchDistanceKm(batch);
+        return origin + " -> " + dest + " (" + distKm + " km)";
     }
 
     private Map<String, Object> createTripRecord(String tripId, String batchCode, String productName, String route,
-            String date, String departureTime, String arrivalTime, int complianceScore,
-            double avgTemp, String status, String statusText, String blockchainHash,
+            String date, String departureTime, String arrivalTime, Integer complianceScore,
+            Double avgTemp, String status, String statusText, String blockchainHash,
             String driverName, String vehiclePlate, String supermarket) {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("tripId", tripId);
@@ -534,33 +1438,89 @@ public class SupplyChainWorkflowController {
         map.put("status", status);
         map.put("statusText", statusText);
         map.put("blockchainHash", blockchainHash);
-        map.put("driverName", driverName != null ? driverName : "Lê Hoàng Nam");
-        map.put("vehiclePlate", vehiclePlate != null ? vehiclePlate : "49C-567.89");
-        map.put("supermarket", supermarket != null ? supermarket : "Siêu Thị Co.opmart Quận 7");
+        map.put("driverName", driverName != null ? driverName : "");
+        map.put("vehiclePlate", vehiclePlate != null ? vehiclePlate : "");
+        map.put("supermarket", supermarket != null ? supermarket : "Co.opmart Huỳnh Tấn Phát (Quận 7)");
         return map;
     }
 
-    private Map<String, Object> createTripRecord(String tripId, String batchCode, String productName, String route,
-            String date, String departureTime, String arrivalTime, int complianceScore,
-            double avgTemp, String status, String statusText, String blockchainHash) {
-        return createTripRecord(tripId, batchCode, productName, route, date, departureTime, arrivalTime,
-                complianceScore, avgTemp, status, statusText, blockchainHash, "Lê Hoàng Nam", "49C-567.89",
-                "Siêu Thị Co.opmart Quận 7");
+    private Optional<FoodBatchDocument> findOtherCargoOccupiedBatch(
+            String batchCode, String vehiclePlate, String driverName) {
+        final String targetPlate = vehiclePlate != null ? vehiclePlate.trim().toUpperCase() : "";
+        final String targetDriver = driverName != null ? driverName.trim().toLowerCase() : "";
+        if (targetPlate.isEmpty() && targetDriver.isEmpty()) {
+            return Optional.empty();
+        }
+        return blockchainService.findAllBatches().stream()
+                .filter(b -> b.getBatchCode() != null && !batchCode.equalsIgnoreCase(b.getBatchCode()))
+                .filter(b -> {
+                    String st = b.getStatus() != null ? b.getStatus().trim().toUpperCase() : "";
+                    boolean isInTransit = "IN_TRANSIT".equals(st);
+                    boolean isPreDepartureLoading = ("READY_FOR_PICKUP".equals(st) || "ASSIGNED_PENDING".equals(st))
+                            && (Boolean.TRUE.equals(b.getTransportJourney().get("door_open"))
+                                    || Boolean.TRUE.equals(b.getTransportJourney().get("loading_confirmed")));
+                    return isInTransit || isPreDepartureLoading;
+                })
+                .filter(b -> {
+                    String v = String.valueOf(b.getTransportJourney().getOrDefault("vehicle_plate", "")).trim()
+                            .toUpperCase();
+                    String d = String.valueOf(b.getTransportJourney().getOrDefault("driver_name", "")).trim()
+                            .toLowerCase();
+                    boolean matchVehicle = !targetPlate.isEmpty() && !v.isEmpty()
+                            && (v.equals(targetPlate) || targetPlate.contains(v) || v.contains(targetPlate));
+                    boolean matchDriver = !targetDriver.isEmpty() && !d.isEmpty()
+                            && (d.contains(targetDriver) || targetDriver.contains(d));
+                    return matchVehicle || matchDriver;
+                })
+                .findFirst();
     }
 
     @PostMapping("/driver/start-trip")
     public ResponseEntity<?> startDriverTrip(@RequestBody Map<String, String> body) {
-        String batchCode = body.getOrDefault("batchCode", "LOT-VEG-2026-001");
-        String vehiclePlate = body.getOrDefault("vehiclePlate", "49C-567.89");
-        String driverName = body.getOrDefault("driverName", "Lê Hoàng Nam");
+        String batchCode = safeTrim(body, "batchCode");
+        if (batchCode.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "BATCH_CODE_REQUIRED",
+                    "message", "Vui lòng cung cấp mã lô hàng cần khởi hành!"));
+        }
+        Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
+        if (batchOpt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        FoodBatchDocument batch = batchOpt.get();
+        Authentication drvAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(drvAuth, "LOGISTICS_DRIVER") && !isAdmin(drvAuth) && !isDriverAssigned(drvAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "ACCESS_DENIED",
+                    "message", "Bạn không được phân công vận chuyển lô hàng " + batchCode + "!"));
+        }
+        String batchStartSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (!"ASSIGNED_PENDING".equals(batchStartSt) && !"READY_FOR_PICKUP".equals(batchStartSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "INVALID_BATCH_STATE",
+                    "message", "Lô hàng " + batchCode + " đang ở trạng thái " + formatStatusVi(batchStartSt)
+                            + ", chỉ có thể bắt đầu chuyến khi đang chờ khởi hành hoặc chờ tài xế nhận!"));
+        }
+        String existingPlate = safeTrim(batch.getTransportJourney(), "vehicle_plate");
+        String existingDriver = safeTrim(batch.getTransportJourney(), "driver_name");
+        String vehiclePlate = safeTrim(body, "vehiclePlate");
+        if (vehiclePlate.isEmpty())
+            vehiclePlate = existingPlate;
+        if (vehiclePlate.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "VEHICLE_PLATE_REQUIRED",
+                    "message", "Không thể khởi hành chuyến xe khi chưa gán biển số xe tải lạnh!"));
+        }
+        String driverName = safeTrim(body, "driverName");
+        if (driverName.isEmpty())
+            driverName = existingDriver;
+        if (driverName.isEmpty() && isAuthenticated(drvAuth)) {
+            driverName = drvAuth.getName();
+        }
 
-        // Kiểm tra quy tắc đơn nhiệm: 1 tài xế / 1 phương tiện chỉ được chở 1 lô hàng
-        // cùng lúc
-        // Hai tài xế khác nhau trên hai phương tiện khác nhau hoàn toàn được phép chạy
-        // song song độc lập
         List<FoodBatchDocument> allBatches = blockchainService.findAllBatches();
-        final String targetPlate = vehiclePlate != null ? vehiclePlate.trim().toUpperCase() : "";
-        final String targetDriver = driverName != null ? driverName.trim().toLowerCase() : "";
+        final String targetPlate = vehiclePlate.trim().toUpperCase();
+        final String targetDriver = driverName.trim().toLowerCase();
 
         Optional<FoodBatchDocument> alreadyRunning = allBatches.stream()
                 .filter(b -> "IN_TRANSIT".equalsIgnoreCase(b.getStatus())
@@ -588,41 +1548,74 @@ public class SupplyChainWorkflowController {
                     "activeBatchCode", alreadyRunning.get().getBatchCode()));
         }
 
-        Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
-        if (batchOpt.isEmpty()) {
-            return ResponseEntity.notFound().build();
+        boolean hasLoadingTelemetry = !safeTrim(batch.getTransportJourney(), "loading_started_at").isEmpty()
+                || Boolean.TRUE.equals(batch.getTransportJourney().get("loading_confirmed"));
+        if (!hasLoadingTelemetry) {
+            cassandraService.clearTelemetryForBatch(batchCode);
         }
 
-        FoodBatchDocument batch = batchOpt.get();
+        Instant departedNow = Instant.now();
+        String existingDeliveryStart = safeTrim(batch.getTransportJourney(), "delivery_started_at");
+        if (existingDeliveryStart.isEmpty()) {
+            String loadedAt = safeTrim(batch.getTransportJourney(), "loading_started_at");
+            existingDeliveryStart = !loadedAt.isEmpty() ? loadedAt : departedNow.toString();
+        }
         String resolvedRoute = resolveBatchRoute(batch);
+        int resolvedDistKm = resolveBatchDistanceKm(batch);
+        long estimatedDurationMs = Math.max(30_000L, Math.min(90_000L, Math.round(resolvedDistKm * 250.0)));
+        String existingDev = safeTrim(batch.getTransportJourney(), "iot_device_id");
+        String requestedDev = safeTrim(body, "deviceId", existingDev);
+        String resolvedDeviceId = MqttIngestionService.deriveDeviceId(
+                "SENSOR-STORAGE-FARM".equalsIgnoreCase(requestedDev) ? null : requestedDev,
+                vehiclePlate,
+                batchCode);
+
         batch.setStatus("IN_TRANSIT");
         batch.getTransportJourney().put("vehicle_plate", vehiclePlate);
         batch.getTransportJourney().put("driver_name", driverName);
+        if (safeTrim(batch.getTransportJourney(), "driver_username").isEmpty()) {
+            if (hasRole(drvAuth, "LOGISTICS_DRIVER") && isAuthenticated(drvAuth)) {
+                batch.getTransportJourney().put("driver_username", drvAuth.getName());
+            }
+        }
         batch.getTransportJourney().put("route", resolvedRoute);
-        batch.getTransportJourney().put("departed_at", Instant.now().toString());
+        batch.getTransportJourney().put("distance_km", resolvedDistKm);
+        batch.getTransportJourney().put("estimated_duration_ms", estimatedDurationMs);
+        batch.getTransportJourney().put("delivery_started_at", existingDeliveryStart);
+        batch.getTransportJourney().put("departed_at", departedNow.toString());
+        batch.getTransportJourney().put("resumed_at", departedNow.toString());
+        batch.getTransportJourney().put("accumulated_travel_ms", 0L);
+        batch.getTransportJourney().put("paused_progress", 0.0);
+        batch.getTransportJourney().put("trip_paused", false);
+        batch.getTransportJourney().remove("paused_at");
         batch.getTransportJourney().put("status", "IN_TRANSIT");
         batch.getTransportJourney().put("door_open", false);
         batch.getTransportJourney().put("loading_confirmed", true);
-        batch.getTransportJourney().put("iot_device_id", "ESP32-MULTI-01");
+        batch.getTransportJourney().put("iot_device_id", resolvedDeviceId);
         blockchainService.saveFoodBatch(batch);
+        mqttService.updateTripPauseState(batchCode, false, false, 0.0, 0L, departedNow.toEpochMilli());
 
         BlockchainBlock block = blockchainService.mintBlock(
                 batchCode,
                 "DRIVER_DEPARTED_IN_TRANSIT",
-                driverName + " (" + vehiclePlate + ")",
+                driverName + (vehiclePlate.isEmpty() ? "" : " (" + vehiclePlate + ")"),
                 "LOGISTICS_DRIVER",
                 Map.of(
                         "action", "TRUCK_DEPARTED",
                         "route", resolvedRoute,
-                        "departedAt", Instant.now().toString(),
+                        "distanceKm", resolvedDistKm,
+                        "deliveryStartedAt", existingDeliveryStart,
+                        "departedAt", departedNow.toString(),
+                        "iotDeviceId", resolvedDeviceId,
                         "telemetryActive", true),
                 cassandraService.buildMerkleLeavesForBatch(batchCode));
 
         try {
-            mqttService.syncDynamicProfileToEsp32(batchCode, batch.getCategory(), vehiclePlate, "ESP32-MULTI-01",
-                    batch.getProductName());
+            mqttService.syncDynamicProfileToEsp32(batchCode, batch.getCategory(), vehiclePlate, resolvedDeviceId,
+                    batch.getProductName(), batch.getTotalWeightKg(), departedNow.toEpochMilli(), "IN_TRANSIT", false);
+            mqttService.recordPreCoolOrDoorSample(batchCode, false, true);
         } catch (Exception e) {
-            // MQTT optional
+
         }
 
         Map<String, Object> wsPayload = Map.of(
@@ -642,11 +1635,95 @@ public class SupplyChainWorkflowController {
                 "batch", batch));
     }
 
+    @PostMapping("/driver/resume-trip")
+    public ResponseEntity<?> resumeDriverTrip(@RequestBody Map<String, String> body) {
+        String batchCode = safeTrim(body, "batchCode");
+        if (batchCode.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "BATCH_CODE_REQUIRED",
+                    "message", "Vui lòng cung cấp mã lô hàng cần khởi hành tiếp!"));
+        }
+        Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
+        if (batchOpt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        FoodBatchDocument batch = batchOpt.get();
+        Authentication drvAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(drvAuth, "LOGISTICS_DRIVER") && !isAdmin(drvAuth) && !isDriverAssigned(drvAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "ACCESS_DENIED",
+                    "message", "Bạn không có quyền điều khiển chuyến xe của tài xế khác!"));
+        }
+        String curSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (!"IN_TRANSIT".equals(curSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "INVALID_BATCH_STATE",
+                    "message", "Chỉ chuyến xe đang trong lộ trình (IN_TRANSIT) mới có thể tiếp tục khởi hành!"));
+        }
+        if (Boolean.TRUE.equals(batch.getTransportJourney().get("door_open"))) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "DOOR_STILL_OPEN",
+                    "message", "Cửa thùng xe đang mở! Vui lòng đóng kín cửa thùng xe trước khi khởi hành tiếp!"));
+        }
+
+        Instant resumeNow = Instant.now();
+        long accMs = 0L;
+        Object accObj = batch.getTransportJourney().get("accumulated_travel_ms");
+        if (accObj instanceof Number nAcc) {
+            accMs = Math.max(0L, nAcc.longValue());
+        }
+        double pausedProg = 0.0;
+        Object progObj = batch.getTransportJourney().get("paused_progress");
+        if (progObj instanceof Number nProg) {
+            pausedProg = Math.min(1.0, Math.max(0.0, nProg.doubleValue()));
+        }
+
+        batch.getTransportJourney().put("trip_paused", false);
+        batch.getTransportJourney().put("resumed_at", resumeNow.toString());
+        batch.getTransportJourney().remove("paused_at");
+        blockchainService.saveFoodBatch(batch);
+
+        String plate = safeTrim(batch.getTransportJourney(), "vehicle_plate");
+        String devId = MqttIngestionService.deriveDeviceId(
+                safeTrim(batch.getTransportJourney(), "iot_device_id"),
+                plate,
+                batchCode);
+        try {
+            mqttService.updateTripPauseState(batchCode, false, false, pausedProg, accMs, resumeNow.toEpochMilli());
+            mqttService.syncDoorStateToEsp32(devId, batchCode, false, false);
+        } catch (Exception ignored) {
+        }
+
+        Map<String, Object> wsPayload = new LinkedHashMap<>();
+        wsPayload.put("batchCode", batchCode);
+        wsPayload.put("status", "IN_TRANSIT");
+        wsPayload.put("event", "DRIVER_RESUMED");
+        wsPayload.put("tripPaused", false);
+        wsPayload.put("doorOpen", false);
+        wsPayload.put("resumedAt", resumeNow.toString());
+        wsPayload.put("accumulatedTravelMs", accMs);
+        wsPayload.put("pausedProgress", pausedProg);
+        wsPayload.put("timestamp", resumeNow.toString());
+        messagingTemplate.convertAndSend("/topic/batch-status", wsPayload);
+
+        return ResponseEntity.ok(Map.of(
+                "status", "IN_TRANSIT",
+                "tripPaused", false,
+                "resumedAt", resumeNow.toString(),
+                "accumulatedTravelMs", accMs,
+                "pausedProgress", pausedProg,
+                "message", "Đã đóng cửa an toàn và tiếp tục hành trình vận chuyển!",
+                "batch", batch));
+    }
+
     @PostMapping("/driver/complete-trip")
     public ResponseEntity<?> completeDriverTrip(@RequestBody Map<String, String> body) {
-        String batchCode = body.getOrDefault("batchCode", "LOT-VEG-2026-001");
-        String supermarket = body.getOrDefault("supermarketName", "Siêu Thị Co.opmart Quận 7");
-        String driverName = body.getOrDefault("driverName", "Lê Hoàng Nam");
+        String batchCode = safeTrim(body, "batchCode");
+        if (batchCode.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "BATCH_CODE_REQUIRED",
+                    "message", "Vui lòng cung cấp mã lô hàng cần bàn giao!"));
+        }
 
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
         if (batchOpt.isEmpty()) {
@@ -654,21 +1731,64 @@ public class SupplyChainWorkflowController {
         }
 
         FoodBatchDocument batch = batchOpt.get();
-        // Không ghi đè lùi trạng thái nếu lô hàng đã được KCS nghiệm thu hoặc đã lên kệ
-        String prevSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
-        if (!"QC_ACCEPTED".equals(prevSt) && !"ON_SHELF".equals(prevSt) && !"SOLD".equals(prevSt)
-                && !"RECALLED".equals(prevSt)) {
-            batch.setStatus("ARRIVED_AT_STORE");
+        Authentication compAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(compAuth, "LOGISTICS_DRIVER") && !isAdmin(compAuth) && !isDriverAssigned(compAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "ACCESS_DENIED",
+                    "message", "Bạn không có quyền bàn giao chuyến xe không thuộc phân công của mình!"));
         }
-        batch.getTransportJourney().put("arrived_at", Instant.now().toString());
-        batch.getTransportJourney().put("destination_store", supermarket);
+        String prevSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (!"IN_TRANSIT".equals(prevSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "INVALID_BATCH_STATE",
+                    "message", "Lô hàng " + batchCode + " đang ở trạng thái " + formatStatusVi(prevSt)
+                            + ". Chỉ chuyến xe đang vận chuyển mới có thể xác nhận đến kho!"));
+        }
+        String existingDest = safeTrim(batch.getTransportJourney(), "destination_store");
+        String existingDriver = safeTrim(batch.getTransportJourney(), "driver_name");
+        String supermarket = safeTrim(body, "supermarketName");
+        if (supermarket.isEmpty()) {
+            supermarket = existingDest.isEmpty() ? "Co.opmart Huỳnh Tấn Phát (Quận 7)" : existingDest;
+        }
+        String driverName = safeTrim(body, "driverName");
+        if (driverName.isEmpty()) {
+            driverName = existingDriver;
+        }
+
+        Instant arrivedNow = Instant.now();
+        batch.setStatus("ARRIVED_AT_STORE");
+        batch.getTransportJourney().put("arrived_at", arrivedNow.toString());
+        batch.getTransportJourney().put("delivery_ended_at", arrivedNow.toString());
+        batch.getTransportJourney().put("completed_at", arrivedNow.toString());
         batch.getTransportJourney().put("status", "ARRIVED_AT_STORE");
+        batch.getTransportJourney().put("trip_paused", false);
+        batch.getTransportJourney().remove("paused_at");
+        batch.getTransportJourney().put("destination_store", supermarket);
+        batch.getTransportJourney().put("route", resolveBatchRoute(batch));
+        batch.getTransportJourney().put("distance_km", resolveBatchDistanceKm(batch));
         blockchainService.saveFoodBatch(batch);
+
+        String vPlateForGraph = String.valueOf(batch.getTransportJourney().getOrDefault("vehicle_plate", "")).trim();
+        if (!vPlateForGraph.isEmpty() && !supermarket.isEmpty()) {
+            try {
+                neo4jService.recordTruckDeliveryToStore(batchCode, vPlateForGraph, supermarket);
+            } catch (Exception ignored) {
+            }
+        }
+
+        try {
+            String devId = MqttIngestionService.deriveDeviceId(
+                    String.valueOf(batch.getTransportJourney().getOrDefault("iot_device_id", "")),
+                    vPlateForGraph,
+                    batchCode);
+            mqttService.resetEsp32ToStandby(devId, batchCode);
+        } catch (Exception ignored) {
+        }
 
         BlockchainBlock block = blockchainService.mintBlock(
                 batchCode,
                 "TRUCK_ARRIVED_AT_SUPERMARKET",
-                driverName,
+                driverName.isEmpty() ? "Tài xế vận tải" : driverName,
                 "LOGISTICS_DRIVER",
                 Map.of(
                         "action", "ARRIVED_AT_SUPERMARKET",
@@ -676,51 +1796,66 @@ public class SupplyChainWorkflowController {
                         "arrivedAt", Instant.now().toString()),
                 cassandraService.buildMerkleLeavesForBatch(batchCode));
 
-        String vehiclePlate = String.valueOf(batch.getTransportJourney().getOrDefault("vehicle_plate", "49C-567.89"));
-        try {
-            neo4jService.recordTruckDeliveryToStore(batchCode, vehiclePlate, supermarket);
-        } catch (Exception e) {
-            // Neo4j optional
-        }
-
-        // Tính nhiệt độ trung bình thực tế từ lịch sử cảm biến của chuyến xe
         List<SensorTelemetryDto> tripTelemetry = cassandraService.getTelemetryByBatch(batchCode);
-        double realAvgTemp = tripTelemetry.stream()
-                .filter(t -> t.getTemperature() != null)
-                .mapToDouble(SensorTelemetryDto::getTemperature)
-                .average()
-                .orElseGet(() -> {
-                    StorageProfile p = profileRepository.findById(batch.getCategory()).orElse(null);
-                    return p != null ? Math.round(((p.getMinTemp() + p.getMaxTemp()) / 2.0) * 10.0) / 10.0 : 9.5;
-                });
-        realAvgTemp = Math.round(realAvgTemp * 10.0) / 10.0;
-
-        // Lưu ngay vào lịch sử chuyến xe thực tế của tài xế
+        Double realAvgTemp = null;
+        long totalSamples = tripTelemetry.size();
+        Integer realComplianceScore = null;
+        if (totalSamples > 0) {
+            OptionalDouble avgOpt = tripTelemetry.stream()
+                    .filter(t -> t.getTemperature() != null)
+                    .mapToDouble(SensorTelemetryDto::getTemperature)
+                    .average();
+            if (avgOpt.isPresent()) {
+                realAvgTemp = Math.round(avgOpt.getAsDouble() * 10.0) / 10.0;
+            }
+            long breachedSamples = tripTelemetry.stream().filter(t -> Boolean.TRUE.equals(t.getIsBreached())).count();
+            realComplianceScore = (int) Math.max(0, Math.round(((totalSamples - breachedSamples) * 100.0) / totalSamples));
+        }
         String completedRoute = resolveBatchRoute(batch);
+        String vehiclePlate = vPlateForGraph;
+        java.time.ZoneId vnZone = java.time.ZoneId.of("Asia/Ho_Chi_Minh");
+        java.time.format.DateTimeFormatter timeFmt = java.time.format.DateTimeFormatter.ofPattern("dd/MM HH:mm:ss")
+                .withZone(vnZone);
+        java.time.format.DateTimeFormatter dateFmt = java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy")
+                .withZone(vnZone);
+        Instant nowTs = arrivedNow;
+        String loadingConfirmedRaw = safeTrim(batch.getTransportJourney(), "loading_confirmed_at");
+        String deliveryStartedRaw = safeTrim(batch.getTransportJourney(), "delivery_started_at");
+        String departedRaw = safeTrim(batch.getTransportJourney(), "departed_at");
+        String startTsForDisplay = !departedRaw.isEmpty() ? departedRaw : deliveryStartedRaw;
+        String departedDisplay = formatInstantTimeOrRaw(startTsForDisplay, timeFmt, nowTs);
+        long deliveryDurationSec = 0L;
+        try {
+            String baseStart = !deliveryStartedRaw.isEmpty() ? deliveryStartedRaw : departedRaw;
+            if (!baseStart.isEmpty()) {
+                deliveryDurationSec = Math.max(0L,
+                        java.time.Duration.between(Instant.parse(baseStart), nowTs).getSeconds());
+            }
+        } catch (Exception ignored) {
+        }
         Map<String, Object> savedTrip = createTripRecord(
                 "TRIP-VN-" + (System.currentTimeMillis() % 10000),
                 batchCode,
                 batch.getProductName(),
                 completedRoute,
-                java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy")),
-                String.valueOf(batch.getTransportJourney().getOrDefault("departed_at", "05:30")),
-                java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")) + " - Hôm nay",
-                100,
+                dateFmt.format(nowTs),
+                departedDisplay,
+                timeFmt.format(nowTs),
+                realComplianceScore,
                 realAvgTemp,
-                "DELIVERED",
+                "ARRIVED_AT_STORE",
                 "Đã đến cổng kho tiếp nhận, chờ KCS kiểm định",
                 block.getCurrentHash(),
                 driverName,
                 vehiclePlate,
                 supermarket);
-        dynamicCompletedTrips.add(0, savedTrip);
-
-        // Đưa thiết bị IoT ESP32 về trạng thái STANDBY (tắt relay, tắt chuông, hiện màn
-        // hình chờ)
-        try {
-            mqttService.resetEsp32ToStandby("ESP32-MULTI-01");
-        } catch (Exception ignored) {
-        }
+        savedTrip.put("category", batch.getCategory());
+        savedTrip.put("loadingConfirmedAt", loadingConfirmedRaw);
+        savedTrip.put("deliveryStartedAt", deliveryStartedRaw);
+        savedTrip.put("departedAt", departedRaw);
+        savedTrip.put("arrivedAt", nowTs.toString());
+        savedTrip.put("deliveryDurationSeconds", deliveryDurationSec);
+        blockchainService.saveDriverTrip(savedTrip);
 
         messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
                 "batchCode", batchCode,
@@ -732,56 +1867,112 @@ public class SupplyChainWorkflowController {
         return ResponseEntity.ok(Map.of(
                 "status", batch.getStatus(),
                 "batchCode", batchCode,
-                "message", "Xe lạnh đã đến cổng kho tiếp nhận an toàn! Đang chờ kiểm định viên KCS nghiệm thu chất lượng.",
+                "message",
+                "Xe lạnh đã đến cổng kho tiếp nhận an toàn! Đang chờ kiểm định viên KCS nghiệm thu chất lượng.",
                 "block", block,
                 "batch", batch,
                 "completedTrip", savedTrip,
-                "tripHistory", dynamicCompletedTrips));
+                "tripHistory", blockchainService.loadDriverTrips()));
     }
 
     @PostMapping("/driver/reset-trip")
     public ResponseEntity<?> resetDriverTrip(@RequestBody(required = false) Map<String, String> body) {
-        String batchCode = body != null ? body.getOrDefault("batchCode", "LOT-VEG-2026-001") : "LOT-VEG-2026-001";
-        Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
-        if (batchOpt.isPresent()) {
-            FoodBatchDocument batch = batchOpt.get();
-            batch.setStatus("READY_FOR_PICKUP");
-            batch.getTransportJourney().put("status", "READY_FOR_PICKUP");
-            batch.getTransportJourney().remove("departed_at");
-            batch.getTransportJourney().remove("arrived_at");
-            batch.getTransportJourney().put("door_open", false);
-            batch.getTransportJourney().put("loading_confirmed", false);
-            batch.getTransportJourney().remove("door_locked_after_delivery");
-            batch.getTransportJourney().remove("door_request_status");
-            batch.getTransportJourney().remove("door_request_reason");
-            blockchainService.saveFoodBatch(batch);
+        String batchCode = safeTrim(body, "batchCode");
+        if (batchCode.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "BATCH_CODE_REQUIRED",
+                    "message", "Vui lòng cung cấp mã lô hàng cần đặt lại!"));
         }
+        Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
+        if (batchOpt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        FoodBatchDocument batch = batchOpt.get();
+        Authentication rstAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(rstAuth, "LOGISTICS_DRIVER") && !isAdmin(rstAuth) && !isDriverAssigned(rstAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "ACCESS_DENIED",
+                    "message", "Bạn không có quyền đặt lại chuyến xe của tài xế khác!"));
+        }
+        String curSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (!"READY_FOR_PICKUP".equals(curSt) && !"IN_TRANSIT".equals(curSt) && !"ARRIVED_AT_STORE".equals(curSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "INVALID_BATCH_STATE_FOR_RESET",
+                    "message", "Không thể đặt lại chuyến xe khi lô hàng đang ở trạng thái " + formatStatusVi(curSt) + "!"));
+        }
+        batch.setStatus("READY_FOR_PICKUP");
+        batch.getTransportJourney().put("status", "READY_FOR_PICKUP");
+        batch.getTransportJourney().remove("departed_at");
+        batch.getTransportJourney().remove("arrived_at");
+        batch.getTransportJourney().remove("loading_started_at");
+        batch.getTransportJourney().remove("loading_confirmed_at");
+        batch.getTransportJourney().remove("delivery_started_at");
+        batch.getTransportJourney().remove("delivery_ended_at");
+        batch.getTransportJourney().remove("completed_at");
+        batch.getTransportJourney().remove("trip_paused");
+        batch.getTransportJourney().remove("paused_at");
+        batch.getTransportJourney().remove("paused_progress");
+        batch.getTransportJourney().remove("accumulated_travel_ms");
+        batch.getTransportJourney().remove("resumed_at");
+        batch.getTransportJourney().put("door_open", false);
+        batch.getTransportJourney().put("loading_confirmed", false);
+        batch.getTransportJourney().remove("door_locked_after_delivery");
+        batch.getTransportJourney().remove("door_request_status");
+        batch.getTransportJourney().remove("door_request_reason");
+        blockchainService.saveFoodBatch(batch);
+        blockchainService.removeDriverTripByBatchCode(batchCode);
+        cassandraService.clearTelemetryForBatch(batchCode);
+        redisService.clearLatestTelemetry(batchCode);
+        mqttService.clearActiveTripContext(batchCode);
         try {
-            mqttService.resetEsp32ToStandby("ESP32-MULTI-01");
+            String devId = MqttIngestionService.deriveDeviceId(
+                    safeTrim(batch.getTransportJourney(), "iot_device_id"),
+                    safeTrim(batch.getTransportJourney(), "vehicle_plate"),
+                    batchCode);
+            mqttService.resetEsp32ToStandby(devId, batchCode);
         } catch (Exception ignored) {
         }
         messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
                 "batchCode", batchCode,
                 "status", "READY_FOR_PICKUP",
-                "event", "DRIVER_RESET"));
+                "event", "DRIVER_RESET",
+                "telemetryCleared", true,
+                "timestamp", Instant.now().toString()));
         return ResponseEntity.ok(Map.of(
                 "status", "READY_FOR_PICKUP",
                 "batchCode", batchCode,
-                "message", "Đã đặt lại trạng thái chờ khởi hành"));
+                "telemetryCleared", true,
+                "message", "Đã đặt lại trạng thái chờ khởi hành và xóa sạch dữ liệu biểu đồ nhiệt độ của lô hàng."));
     }
 
-    // Driver Assignment & Sensor Operations
     @PostMapping("/driver/assign-batch")
     public ResponseEntity<?> assignBatchToDriver(@RequestBody Map<String, String> body) {
-        String batchCode = body.getOrDefault("batchCode", "").trim();
-        String driverUsername = body.getOrDefault("driverUsername", "").trim();
-        String driverName = body.getOrDefault("driverName", "").trim();
-        String vehiclePlate = body.getOrDefault("vehiclePlate", "").trim().toUpperCase();
+        String batchCode = safeTrim(body, "batchCode");
+        String driverUsername = safeTrim(body, "driverUsername");
+        String driverName = safeTrim(body, "driverName");
+        String vehiclePlate = safeTrim(body, "vehiclePlate").toUpperCase();
 
-        if (batchCode.isEmpty() || (driverName.isEmpty() && vehiclePlate.isEmpty())) {
+        if (batchCode.isEmpty() || (driverUsername.isEmpty() && driverName.isEmpty() && vehiclePlate.isEmpty())) {
             return ResponseEntity.badRequest().body(Map.of(
                     "status", "ERROR",
                     "message", "Vui lòng chọn lô hàng và tài xế cần giao!"));
+        }
+        if (!driverUsername.isEmpty()) {
+            Optional<com.smartchain.entity.User> targetDrv = userRepository.findByUsernameIgnoreCase(driverUsername);
+            if (targetDrv.isEmpty() || !Boolean.TRUE.equals(targetDrv.get().getIsActive())
+                    || targetDrv.get().getRole() == null
+                    || !"LOGISTICS_DRIVER".equalsIgnoreCase(targetDrv.get().getRole().getRoleName())) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "INVALID_OR_INACTIVE_DRIVER",
+                        "message", "Tài khoản tài xế '" + driverUsername + "' không tồn tại, đang bị khóa hoặc không phải LOGISTICS_DRIVER!"));
+            }
+            if (driverName.isEmpty()) {
+                driverName = targetDrv.get().getFullName();
+            }
+            if (vehiclePlate.isEmpty() && targetDrv.get().getAssignedEntity() != null) {
+                vehiclePlate = targetDrv.get().getAssignedEntity().replaceAll("^Xe[^0-9A-Z]*", "").trim().toUpperCase();
+            }
         }
 
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
@@ -789,8 +1980,17 @@ public class SupplyChainWorkflowController {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
+        String assignSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (!"CREATED".equals(assignSt) && !"ASSIGNED_PENDING".equals(assignSt) && !"READY_FOR_PICKUP".equals(assignSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_BATCH_STATE_FOR_ASSIGNMENT",
+                    "message", "Lô hàng " + batchCode + " đang ở trạng thái " + formatStatusVi(assignSt)
+                            + ", không thể điều phối gán tài xế lúc này!"));
+        }
 
-        // Kiểm tra xem tài xế này đã nhận/đang chờ tối đa 3 lô hàng chưa
+        final String targetAssignPlate = vehiclePlate;
+        final String targetAssignDriver = driverName;
         List<FoodBatchDocument> allBatches = blockchainService.findAllBatches();
         long currentDriverActiveCount = allBatches.stream()
                 .filter(b -> !batchCode.equalsIgnoreCase(b.getBatchCode()))
@@ -803,8 +2003,8 @@ public class SupplyChainWorkflowController {
                             .toUpperCase();
                     String d = String.valueOf(b.getTransportJourney().getOrDefault("driver_name", "")).trim()
                             .toLowerCase();
-                    boolean matchPlate = !vehiclePlate.isEmpty() && !v.isEmpty() && v.equals(vehiclePlate);
-                    boolean matchDriver = !driverName.isEmpty() && !d.isEmpty() && d.equalsIgnoreCase(driverName);
+                    boolean matchPlate = !targetAssignPlate.isEmpty() && !v.isEmpty() && v.equals(targetAssignPlate);
+                    boolean matchDriver = !targetAssignDriver.isEmpty() && !d.isEmpty() && d.equalsIgnoreCase(targetAssignDriver);
                     return matchPlate || matchDriver;
                 })
                 .count();
@@ -847,25 +2047,29 @@ public class SupplyChainWorkflowController {
 
     @PostMapping("/driver/revoke-batch")
     public ResponseEntity<?> revokeBatchAssignment(@RequestBody Map<String, String> body) {
-        String batchCode = body.getOrDefault("batchCode", "").trim();
+        String batchCode = safeTrim(body, "batchCode");
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
         if (batchOpt.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
-        if ("IN_TRANSIT".equalsIgnoreCase(batch.getStatus())) {
+        String revSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (!"ASSIGNED_PENDING".equals(revSt) && !"READY_FOR_PICKUP".equals(revSt) && !"CREATED".equals(revSt)) {
             return ResponseEntity.badRequest().body(Map.of(
                     "status", "ERROR",
-                    "message", "Không thể thu hồi phân công khi chuyến xe đang di chuyển trên đường!"));
+                    "error", "INVALID_BATCH_STATE_FOR_REVOKE",
+                    "message", "Không thể thu hồi phân công khi lô hàng đang ở trạng thái " + formatStatusVi(revSt) + "!"));
         }
 
-        String oldDriver = String.valueOf(batch.getTransportJourney().getOrDefault("driver_name", ""));
+        String oldDriver = safeTrim(batch.getTransportJourney(), "driver_name");
         batch.setStatus("CREATED");
         batch.getTransportJourney().put("driver_name", "");
         batch.getTransportJourney().put("driver_username", "");
         batch.getTransportJourney().put("vehicle_plate", "");
+        batch.getTransportJourney().put("iot_device_id", "");
         batch.getTransportJourney().put("status", "CREATED");
         blockchainService.saveFoodBatch(batch);
+        neo4jService.detachVehicleAndDeliveryEdges(batchCode);
 
         messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
                 "batchCode", batchCode,
@@ -886,24 +2090,40 @@ public class SupplyChainWorkflowController {
 
     @PostMapping("/driver/respond-batch")
     public ResponseEntity<?> respondToBatchAssignment(@RequestBody Map<String, String> body) {
-        String batchCode = body.getOrDefault("batchCode", "").trim();
-        String decision = body.getOrDefault("decision", "ACCEPT").trim().toUpperCase();
-        String driverName = body.getOrDefault("driverName", "").trim();
-        String vehiclePlate = body.getOrDefault("vehiclePlate", "").trim().toUpperCase();
+        String batchCode = safeTrim(body, "batchCode");
+        String decision = safeTrim(body, "decision", "ACCEPT").toUpperCase();
+        String driverName = safeTrim(body, "driverName");
+        String vehiclePlate = safeTrim(body, "vehiclePlate").toUpperCase();
 
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
         if (batchOpt.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
+        Authentication respAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(respAuth, "LOGISTICS_DRIVER") && !isAdmin(respAuth) && !isDriverAssigned(respAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "ACCESS_DENIED",
+                    "message", "Bạn không có quyền phản hồi điều phối của lô hàng không giao cho mình!"));
+        }
+        String respSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (!"ASSIGNED_PENDING".equals(respSt) && !"READY_FOR_PICKUP".equals(respSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_BATCH_STATE_FOR_RESPOND",
+                    "message", "Lô hàng " + batchCode + " đang ở trạng thái " + formatStatusVi(respSt)
+                            + ", chỉ có thể xác nhận nhận/từ chối khi đang ở trạng thái chờ tài xế nhận!"));
+        }
 
         if ("REJECT".equals(decision) || "REJECTED".equals(decision)) {
             batch.setStatus("CREATED");
             batch.getTransportJourney().put("driver_name", "");
             batch.getTransportJourney().put("driver_username", "");
             batch.getTransportJourney().put("vehicle_plate", "");
+            batch.getTransportJourney().put("iot_device_id", "");
             batch.getTransportJourney().put("status", "CREATED");
             blockchainService.saveFoodBatch(batch);
+            neo4jService.detachVehicleAndDeliveryEdges(batchCode);
 
             messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
                     "batchCode", batchCode,
@@ -921,8 +2141,13 @@ public class SupplyChainWorkflowController {
                             + ". Lô hàng đã được trả về danh sách chờ điều phối của Quản trị viên.",
                     "batch", batch));
         }
+        if (!"ACCEPT".equals(decision) && !"ACCEPTED".equals(decision)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_DECISION",
+                    "message", "Trường decision chỉ chấp nhận ACCEPT hoặc REJECT!"));
+        }
 
-        // Nếu ACCEPT: Kiểm tra giới hạn tối đa 3 lô trong hàng đợi của tài xế
         List<FoodBatchDocument> allBatches = blockchainService.findAllBatches();
         long acceptedCount = allBatches.stream()
                 .filter(b -> !batchCode.equalsIgnoreCase(b.getBatchCode()))
@@ -977,16 +2202,29 @@ public class SupplyChainWorkflowController {
 
     @PostMapping("/driver/request-door-open")
     public ResponseEntity<?> requestEmergencyDoorOpen(@RequestBody Map<String, String> body) {
-        String batchCode = body.getOrDefault("batchCode", "").trim();
-        String driverName = body.getOrDefault("driverName", "Tài xế").trim();
-        String vehiclePlate = body.getOrDefault("vehiclePlate", "").trim();
-        String reason = body.getOrDefault("reason", "Kiểm tra sự cố kỹ thuật thùng lạnh trên đường").trim();
+        String batchCode = safeTrim(body, "batchCode");
+        String driverName = safeTrim(body, "driverName", "Tài xế");
+        String vehiclePlate = safeTrim(body, "vehiclePlate");
+        String reason = safeTrim(body, "reason", "Kiểm tra sự cố kỹ thuật thùng lạnh trên đường");
 
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
         if (batchOpt.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
+        Authentication reqAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(reqAuth, "LOGISTICS_DRIVER") && !isAdmin(reqAuth) && !isDriverAssigned(reqAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "ACCESS_DENIED",
+                    "message", "Bạn không có quyền xin mở cửa cho lô hàng không thuộc chuyến xe của mình!"));
+        }
+        String reqSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (!"IN_TRANSIT".equals(reqSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_BATCH_STATE",
+                    "message", "Chỉ chuyến xe đang chạy (IN_TRANSIT) mới cần xin phép mở cửa khẩn cấp!"));
+        }
         batch.getTransportJourney().put("door_request_status", "PENDING");
         batch.getTransportJourney().put("door_request_reason", reason);
         batch.getTransportJourney().put("door_request_time", Instant.now().toString());
@@ -1014,9 +2252,15 @@ public class SupplyChainWorkflowController {
 
     @PostMapping("/driver/approve-door-open")
     public ResponseEntity<?> approveEmergencyDoorOpen(@RequestBody Map<String, String> body) {
-        String batchCode = body.getOrDefault("batchCode", "").trim();
-        String decision = body.getOrDefault("decision", "APPROVED").trim().toUpperCase();
-        String adminNote = body.getOrDefault("adminNote", "Quản trị viên đã xác minh và xử lý yêu cầu mở cửa").trim();
+        String batchCode = safeTrim(body, "batchCode");
+        String decision = safeTrim(body, "decision", "APPROVED").toUpperCase();
+        if (!"APPROVED".equals(decision) && !"REJECTED".equals(decision)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_DECISION",
+                    "message", "Trường decision chỉ chấp nhận APPROVED hoặc REJECTED!"));
+        }
+        String adminNote = safeTrim(body, "adminNote", "Quản trị viên đã xác minh và xử lý yêu cầu mở cửa");
 
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
         if (batchOpt.isEmpty()) {
@@ -1048,19 +2292,32 @@ public class SupplyChainWorkflowController {
 
     @PostMapping("/driver/open-door")
     public ResponseEntity<?> handleTruckDoorOpen(@RequestBody Map<String, Object> body) {
-        String batchCode = String.valueOf(body.getOrDefault("batchCode", "")).trim();
-        boolean isAtDestination = Boolean.TRUE.equals(body.get("isAtDestination"));
-        boolean forceOpen = Boolean.TRUE.equals(body.get("forceOpen"));
-        String action = String.valueOf(body.getOrDefault("action", "OPEN")).toUpperCase();
-        String driverName = String.valueOf(body.getOrDefault("driverName", "Tài xế")).trim();
-        String vehiclePlate = String.valueOf(body.getOrDefault("vehiclePlate", "")).trim();
+        String batchCode = safeTrim(body, "batchCode");
+        boolean isAtDestination = Boolean.TRUE.equals(body != null ? body.get("isAtDestination") : null);
+        boolean forceOpen = Boolean.TRUE.equals(body != null ? body.get("forceOpen") : null);
+        String action = safeTrim(body, "action", "OPEN").toUpperCase();
+        String driverName = safeTrim(body, "driverName", "Tài xế");
+        String vehiclePlate = safeTrim(body, "vehiclePlate");
 
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
         if (batchOpt.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
-        String currentStatus = String.valueOf(batch.getStatus()).toUpperCase();
+        Authentication doorAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(doorAuth, "LOGISTICS_DRIVER") && !isAdmin(doorAuth) && !isDriverAssigned(doorAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "ACCESS_DENIED",
+                    "message", "Bạn không có quyền thao tác cửa thùng xe của lô hàng không thuộc chuyến của mình!"));
+        }
+        String currentStatus = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if ("CREATED".equals(currentStatus) || "QC_REJECTED".equals(currentStatus) || currentStatus.contains("RECALL")) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_BATCH_STATE_FOR_DOOR",
+                    "message", "Lô hàng " + batchCode + " đang ở trạng thái " + formatStatusVi(currentStatus)
+                            + ", không thể thao tác cửa thùng xe!"));
+        }
         boolean isDeliveredBatch = "ARRIVED_AT_STORE".equals(currentStatus)
                 || "DELIVERED".equals(currentStatus)
                 || "QC_ACCEPTED".equals(currentStatus)
@@ -1072,62 +2329,169 @@ public class SupplyChainWorkflowController {
             if (isDeliveredBatch) {
                 batch.getTransportJourney().put("door_locked_after_delivery", true);
             }
+            boolean keepPausedAfterClose = "IN_TRANSIT".equals(currentStatus)
+                    && (Boolean.TRUE.equals(batch.getTransportJourney().get("trip_paused")) || !isAtDestination);
+            if ("IN_TRANSIT".equals(currentStatus)) {
+                batch.getTransportJourney().put("trip_paused", keepPausedAfterClose);
+            }
             blockchainService.saveFoodBatch(batch);
-            messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
-                    "batchCode", batchCode,
-                    "status", batch.getStatus(),
-                    "event", "DOOR_CLOSED",
-                    "doorOpen", false,
-                    "doorLockedAfterDelivery", isDeliveredBatch,
-                    "timestamp", Instant.now().toString()));
+            String closePlate = vehiclePlate.isEmpty() ? safeTrim(batch.getTransportJourney(), "vehicle_plate") : vehiclePlate;
+            String closeDev = MqttIngestionService.deriveDeviceId(
+                    safeTrim(batch.getTransportJourney(), "iot_device_id"), closePlate, batchCode);
+            if ("IN_TRANSIT".equals(currentStatus)) {
+                mqttService.updateTripPauseState(batchCode, keepPausedAfterClose, false, -1.0, -1L, 0L);
+            }
+            mqttService.syncDoorStateToEsp32(closeDev, batchCode, false, false);
+            if ("IN_TRANSIT".equals(currentStatus)) {
+                mqttService.recordPreCoolOrDoorSample(batchCode, false, true);
+            }
+            Map<String, Object> closeWs = new LinkedHashMap<>();
+            closeWs.put("batchCode", batchCode);
+            closeWs.put("status", batch.getStatus());
+            closeWs.put("event", "DOOR_CLOSED");
+            closeWs.put("doorOpen", false);
+            closeWs.put("tripPaused", keepPausedAfterClose);
+            closeWs.put("doorLockedAfterDelivery", isDeliveredBatch);
+            closeWs.put("timestamp", Instant.now().toString());
+            messagingTemplate.convertAndSend("/topic/batch-status", closeWs);
             return ResponseEntity.ok(Map.of(
                     "status", "DOOR_CLOSED",
                     "doorOpen", false,
+                    "tripPaused", keepPausedAfterClose,
                     "doorLockedAfterDelivery", isDeliveredBatch,
                     "message", isDeliveredBatch
                             ? "Đã đóng cửa thùng xe sau bàn giao! Cửa thùng xe đã khóa an toàn cho đến khi chọn lô tiếp theo."
+                            : keepPausedAfterClose
+                            ? "Đã đóng khóa cửa thùng xe lạnh. Xe đang dừng an toàn — bấm \"Khởi hành tiếp\" để tiếp tục di chuyển."
                             : "Đã đóng khóa bảo mật cửa thùng xe lạnh.",
                     "batch", batch));
         }
 
-        // BƯỚC 1 TRƯỚC KHI XUẤT BẾN: Mở cửa thùng xe tại kho để bốc hàng lên xe
         if ("OPEN_FOR_LOADING".equals(action)) {
+            if (!"ASSIGNED_PENDING".equals(currentStatus) && !"READY_FOR_PICKUP".equals(currentStatus)) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "INVALID_BATCH_STATE_FOR_LOADING",
+                        "message", "Chỉ lô hàng đang chờ xuất bến mới được mở cửa bốc hàng!"));
+            }
+            String loadPlate = vehiclePlate.isEmpty() ? safeTrim(batch.getTransportJourney(), "vehicle_plate") : vehiclePlate;
+            String loadDriver = "Tài xế".equals(driverName) ? safeTrim(batch.getTransportJourney(), "driver_name", driverName) : driverName;
+            Optional<FoodBatchDocument> occupiedOpt = findOtherCargoOccupiedBatch(batchCode, loadPlate, loadDriver);
+            if (occupiedOpt.isPresent()) {
+                FoodBatchDocument occ = occupiedOpt.get();
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "TRUCK_ALREADY_CARGO_LOADED",
+                        "activeBatchCode", occ.getBatchCode(),
+                        "message", "Phương tiện / Tài xế đã mở cửa hoặc đang giữ lô hàng " + occ.getBatchCode()
+                                + " (" + occ.getProductName()
+                                + "). Không thể mở cửa thùng xe nhận lô hàng khác cho đến khi hoàn thành giao lô hiện tại!"));
+            }
+            String existingDev = safeTrim(batch.getTransportJourney(), "iot_device_id");
+            String loadDev = MqttIngestionService.deriveDeviceId(
+                    "SENSOR-STORAGE-FARM".equalsIgnoreCase(existingDev) ? null : existingDev,
+                    loadPlate,
+                    batchCode);
+            Instant loadStartNow = Instant.now();
+            cassandraService.clearTelemetryForBatch(batchCode);
             batch.getTransportJourney().put("door_open", true);
             batch.getTransportJourney().put("loading_confirmed", false);
+            batch.getTransportJourney().put("loading_started_at", loadStartNow.toString());
+            if (safeTrim(batch.getTransportJourney(), "delivery_started_at").isEmpty()) {
+                batch.getTransportJourney().put("delivery_started_at", loadStartNow.toString());
+            }
+            if (!loadDev.isEmpty()) {
+                batch.getTransportJourney().put("iot_device_id", loadDev);
+            }
             blockchainService.saveFoodBatch(batch);
+            if (!loadPlate.isEmpty()) {
+                try {
+                    mqttService.syncDynamicProfileToEsp32(
+                            batchCode,
+                            batch.getCategory(),
+                            loadPlate,
+                            loadDev,
+                            batch.getProductName(),
+                            batch.getTotalWeightKg(),
+                            loadStartNow.toEpochMilli(),
+                            "DOOR_LOADING",
+                            true);
+                    mqttService.recordPreCoolOrDoorSample(batchCode, true, false);
+                } catch (Exception ignored) {
+                }
+            }
             messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
                     "batchCode", batchCode,
                     "status", batch.getStatus(),
                     "event", "DOOR_OPENED_FOR_LOADING",
                     "doorOpen", true,
-                    "timestamp", Instant.now().toString()));
+                    "loadingStartedAt", loadStartNow.toString(),
+                    "timestamp", loadStartNow.toString()));
             return ResponseEntity.ok(Map.of(
                     "status", "DOOR_OPENED_FOR_LOADING",
                     "doorOpen", true,
                     "loadingConfirmed", false,
+                    "loadingStartedAt", loadStartNow.toString(),
                     "message",
-                    "Đã mở cửa thùng xe tại điểm tập kết! Vui lòng kiểm tra bốc hàng và bấm Xác nhận vận chuyển lô hàng & Đóng cửa thùng xe.",
+                    "Đã mở cửa thùng xe nhận lô " + batchCode + "! Khoang lạnh đã ổn định đúng ngưỡng thực phẩm và bắt đầu ghi nhận biểu đồ bảo quản.",
                     "batch", batch));
         }
 
-        // BƯỚC 2 TRƯỚC KHI XUẤT BẾN: Xác nhận đã bốc lô hàng lên xe & đóng kín cửa niêm
-        // phong để mở khóa nút Bắt đầu chuyến xe
         if ("CONFIRM_LOADING_AND_CLOSE".equals(action)) {
+            if (!"ASSIGNED_PENDING".equals(currentStatus) && !"READY_FOR_PICKUP".equals(currentStatus)) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "INVALID_BATCH_STATE_FOR_LOADING",
+                        "message", "Chỉ lô hàng đang chờ xuất bến mới được xác nhận đóng cửa bốc hàng!"));
+            }
+            String resolvedPlate = vehiclePlate.isEmpty()
+                    ? safeTrim(batch.getTransportJourney(), "vehicle_plate")
+                    : vehiclePlate;
+            String resolvedDriver = "Tài xế".equals(driverName) ? safeTrim(batch.getTransportJourney(), "driver_name", driverName) : driverName;
+            Optional<FoodBatchDocument> occupiedOpt = findOtherCargoOccupiedBatch(batchCode, resolvedPlate, resolvedDriver);
+            if (occupiedOpt.isPresent()) {
+                FoodBatchDocument occ = occupiedOpt.get();
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "TRUCK_ALREADY_CARGO_LOADED",
+                        "activeBatchCode", occ.getBatchCode(),
+                        "message", "Phương tiện / Tài xế đang giữ lô hàng " + occ.getBatchCode()
+                                + ". Không thể xác nhận nhận thêm lô hàng khác!"));
+            }
+            Instant loadedNow = Instant.now();
             batch.getTransportJourney().put("door_open", false);
             batch.getTransportJourney().put("loading_confirmed", true);
-            blockchainService.saveFoodBatch(batch);
-
-            try {
-                mqttService.syncDynamicProfileToEsp32(
-                        batchCode,
-                        batch.getCategory(),
-                        vehiclePlate.isEmpty()
-                                ? String.valueOf(
-                                        batch.getTransportJourney().getOrDefault("vehicle_plate", "49C-567.89"))
-                                : vehiclePlate,
-                        "ESP32-MULTI-01",
-                        batch.getProductName());
-            } catch (Exception ignored) {
+            batch.getTransportJourney().put("loading_confirmed_at", loadedNow.toString());
+            if (safeTrim(batch.getTransportJourney(), "loading_started_at").isEmpty()) {
+                batch.getTransportJourney().put("loading_started_at", loadedNow.toString());
+            }
+            if (safeTrim(batch.getTransportJourney(), "delivery_started_at").isEmpty()) {
+                batch.getTransportJourney().put("delivery_started_at", loadedNow.toString());
+            }
+            if (!resolvedPlate.isEmpty()) {
+                String existingDev = safeTrim(batch.getTransportJourney(), "iot_device_id");
+                String devId = MqttIngestionService.deriveDeviceId(
+                        "SENSOR-STORAGE-FARM".equalsIgnoreCase(existingDev) ? null : existingDev,
+                        resolvedPlate,
+                        batchCode);
+                batch.getTransportJourney().put("iot_device_id", devId);
+                blockchainService.saveFoodBatch(batch);
+                try {
+                    mqttService.syncDynamicProfileToEsp32(
+                            batchCode,
+                            batch.getCategory(),
+                            resolvedPlate,
+                            devId,
+                            batch.getProductName(),
+                            batch.getTotalWeightKg(),
+                            loadedNow.toEpochMilli(),
+                            "PRE_COOL",
+                            false);
+                    mqttService.recordPreCoolOrDoorSample(batchCode, false, false);
+                } catch (Exception ignored) {
+                }
+            } else {
+                blockchainService.saveFoodBatch(batch);
             }
 
             messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
@@ -1136,19 +2500,19 @@ public class SupplyChainWorkflowController {
                     "event", "LOADING_CONFIRMED_DOOR_CLOSED",
                     "doorOpen", false,
                     "loadingConfirmed", true,
-                    "timestamp", Instant.now().toString()));
+                    "loadingConfirmedAt", loadedNow.toString(),
+                    "timestamp", loadedNow.toString()));
             return ResponseEntity.ok(Map.of(
                     "status", "LOADING_CONFIRMED",
                     "doorOpen", false,
                     "loadingConfirmed", true,
+                    "loadingConfirmedAt", loadedNow.toString(),
                     "message",
                     "Đã xác nhận bốc lô hàng " + batchCode
-                            + " lên xe, đồng bộ cấu hình thiết bị IoT và đóng niêm phong cửa thùng xe! Bạn có thể bấm Bắt đầu chuyến xe.",
+                            + " lên xe, đóng kín cửa niêm phong và duy trì giám sát bảo quản trong vùng an toàn! Bạn có thể bấm Bắt đầu chuyến xe.",
                     "batch", batch));
         }
 
-        // Nếu lô hàng đã bàn giao và đã đóng cửa -> Khóa không cho mở lại nữa cho tới
-        // khi chọn lô tiếp theo!
         if (isDeliveredBatch && (Boolean.TRUE.equals(batch.getTransportJourney().get("door_locked_after_delivery"))
                 || !Boolean.TRUE.equals(batch.getTransportJourney().get("door_open")))) {
             return ResponseEntity.badRequest().body(Map.of(
@@ -1157,11 +2521,68 @@ public class SupplyChainWorkflowController {
                     "Lô hàng đã được bàn giao và đóng cửa thùng xe! Bạn không thể mở lại cửa thùng xe cho tới khi chọn lô hàng tiếp theo."));
         }
 
-        String requestStatus = String.valueOf(batch.getTransportJourney().getOrDefault("door_request_status", "NONE"));
+        String requestStatus = safeTrim(batch.getTransportJourney(), "door_request_status", "NONE");
         boolean isApproved = "APPROVED".equalsIgnoreCase(requestStatus);
 
+        if (!isAtDestination && !isApproved && !forceOpen) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "CONFIRMATION_REQUIRED",
+                    "message", "Xe chưa đến điểm đích và chưa có lệnh phê duyệt của Admin!"));
+        }
+
         batch.getTransportJourney().put("door_open", true);
+        if (isApproved) {
+            batch.getTransportJourney().put("door_request_status", "CONSUMED");
+        }
+        boolean pausedMidTrip = false;
+        double frozenProgress = 0.0;
+        long frozenAccumulatedMs = 0L;
+        if ("IN_TRANSIT".equals(currentStatus) && !isAtDestination) {
+            Instant pauseNow = Instant.now();
+            int distKm = resolveBatchDistanceKm(batch);
+            long durMs = Math.max(30_000L, Math.min(90_000L, Math.round(distKm * 250.0)));
+            Object estObj = batch.getTransportJourney().get("estimated_duration_ms");
+            if (estObj instanceof Number nEst && nEst.longValue() > 0) {
+                durMs = Math.min(nEst.longValue(), 90_000L);
+            }
+            Object accObj = batch.getTransportJourney().get("accumulated_travel_ms");
+            long prevAccMs = (accObj instanceof Number nAcc) ? Math.max(0L, nAcc.longValue()) : 0L;
+            boolean alreadyPaused = Boolean.TRUE.equals(batch.getTransportJourney().get("trip_paused"));
+            if (alreadyPaused) {
+                frozenAccumulatedMs = prevAccMs;
+            } else {
+                String anchorStr = safeTrim(batch.getTransportJourney(), "resumed_at");
+                if (anchorStr.isEmpty()) {
+                    anchorStr = safeTrim(batch.getTransportJourney(), "departed_at");
+                }
+                long segElapsed = 0L;
+                if (!anchorStr.isEmpty()) {
+                    try {
+                        segElapsed = Math.max(0L, pauseNow.toEpochMilli() - Instant.parse(anchorStr).toEpochMilli());
+                    } catch (Exception ignored) {
+                    }
+                }
+                frozenAccumulatedMs = Math.min(durMs, prevAccMs + segElapsed);
+            }
+            frozenProgress = durMs > 0 ? Math.min(1.0, (double) frozenAccumulatedMs / (double) durMs) : 0.0;
+            pausedMidTrip = true;
+            batch.getTransportJourney().put("trip_paused", true);
+            batch.getTransportJourney().put("paused_at", pauseNow.toString());
+            batch.getTransportJourney().put("accumulated_travel_ms", frozenAccumulatedMs);
+            batch.getTransportJourney().put("paused_progress", frozenProgress);
+        }
         blockchainService.saveFoodBatch(batch);
+
+        String openPlate = vehiclePlate.isEmpty() ? safeTrim(batch.getTransportJourney(), "vehicle_plate") : vehiclePlate;
+        String openDev = MqttIngestionService.deriveDeviceId(
+                safeTrim(batch.getTransportJourney(), "iot_device_id"), openPlate, batchCode);
+        if (pausedMidTrip) {
+            mqttService.updateTripPauseState(batchCode, true, true, frozenProgress, frozenAccumulatedMs, 0L);
+        }
+        mqttService.syncDoorStateToEsp32(openDev, batchCode, true, false);
+        if (!isAtDestination && "IN_TRANSIT".equals(currentStatus)) {
+            mqttService.recordPreCoolOrDoorSample(batchCode, true, true);
+        }
 
         if (isAtDestination) {
             messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
@@ -1181,89 +2602,115 @@ public class SupplyChainWorkflowController {
         }
 
         if (isApproved) {
-            messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
-                    "batchCode", batchCode,
-                    "status", batch.getStatus(),
-                    "event", "DOOR_OPENED_APPROVED",
-                    "doorOpen", true,
-                    "driverName", driverName,
-                    "vehiclePlate", vehiclePlate,
-                    "timestamp", Instant.now().toString()));
+            Map<String, Object> approvedWs = new LinkedHashMap<>();
+            approvedWs.put("batchCode", batchCode);
+            approvedWs.put("status", batch.getStatus());
+            approvedWs.put("event", "DOOR_OPENED_APPROVED");
+            approvedWs.put("doorOpen", true);
+            approvedWs.put("tripPaused", pausedMidTrip);
+            approvedWs.put("pausedProgress", frozenProgress);
+            approvedWs.put("accumulatedTravelMs", frozenAccumulatedMs);
+            approvedWs.put("driverName", driverName);
+            approvedWs.put("vehiclePlate", vehiclePlate);
+            approvedWs.put("timestamp", Instant.now().toString());
+            messagingTemplate.convertAndSend("/topic/batch-status", approvedWs);
             return ResponseEntity.ok(Map.of(
                     "status", "DOOR_OPENED_APPROVED",
                     "doorOpen", true,
+                    "tripPaused", pausedMidTrip,
+                    "pausedProgress", frozenProgress,
+                    "accumulatedTravelMs", frozenAccumulatedMs,
                     "unauthorized", false,
-                    "message", "Đã mở cửa thùng xe theo lệnh phê duyệt khẩn cấp của Quản trị viên.",
+                    "message", "Đã mở cửa thùng xe theo lệnh phê duyệt khẩn cấp của Quản trị viên. Phương tiện đã tạm dừng cho đến khi đóng cửa và khởi hành tiếp.",
                     "batch", batch));
         }
 
-        // TRƯỜNG HỢP MỞ CỬA KHI CHƯA ĐẾN NƠI VÀ CHƯA ĐƯỢC ADMIN PHÊ DUYỆT -> PHÁT CẢNH
-        // BÁO ĐỎ KHẨN CẤP!
-        if (forceOpen) {
-            blockchainService.mintBlock(
-                    batchCode,
-                    "UNAUTHORIZED_DOOR_OPEN_BREACH",
-                    driverName + " (" + vehiclePlate + ")",
-                    "LOGISTICS_DRIVER",
-                    Map.of(
-                            "alert", "CẢNH BÁO MỞ CỬA THÙNG XE TRÁI PHÉP KHI CHƯA TỚI ĐÍCH",
-                            "driverName", driverName,
-                            "vehiclePlate", vehiclePlate,
-                            "timestamp", Instant.now().toString()),
-                    cassandraService.buildMerkleLeavesForBatch(batchCode));
+        mqttService.recordUnauthorizedDoorViolation(batch, driverName, openPlate, "WEB_FORCE_OPEN", null);
+        blockchainService.mintBlock(
+                batchCode,
+                "UNAUTHORIZED_DOOR_OPEN_BREACH",
+                driverName + " (" + vehiclePlate + ")",
+                "LOGISTICS_DRIVER",
+                Map.of(
+                        "alert", "CẢNH BÁO MỞ CỬA THÙNG XE TRÁI PHÉP KHI CHƯA TỚI ĐÍCH",
+                        "driverName", driverName,
+                        "vehiclePlate", vehiclePlate,
+                        "timestamp", Instant.now().toString()),
+                cassandraService.buildMerkleLeavesForBatch(batchCode));
 
-            Map<String, Object> alertPayload = new LinkedHashMap<>();
-            alertPayload.put("batchCode", batchCode);
-            alertPayload.put("status", batch.getStatus());
-            alertPayload.put("event", "UNAUTHORIZED_DOOR_OPEN");
-            alertPayload.put("doorOpen", true);
-            alertPayload.put("driverName", driverName);
-            alertPayload.put("vehiclePlate", vehiclePlate);
-            alertPayload.put("message",
-                    "CẢNH BÁO KHẨN CẤP: Tài xế " + driverName + " (" + vehiclePlate + ") đã tự ý mở cửa thùng xe lô "
-                            + batchCode + " khi chưa tới điểm đích và chưa có lệnh phê duyệt của Admin!");
-            alertPayload.put("timestamp", Instant.now().toString());
+        Map<String, Object> alertPayload = new LinkedHashMap<>();
+        alertPayload.put("batchCode", batchCode);
+        alertPayload.put("status", batch.getStatus());
+        alertPayload.put("event", "UNAUTHORIZED_DOOR_OPEN");
+        alertPayload.put("doorOpen", true);
+        alertPayload.put("tripPaused", pausedMidTrip);
+        alertPayload.put("pausedProgress", frozenProgress);
+        alertPayload.put("accumulatedTravelMs", frozenAccumulatedMs);
+        alertPayload.put("driverName", driverName);
+        alertPayload.put("vehiclePlate", vehiclePlate);
+        alertPayload.put("message",
+                "CẢNH BÁO KHẨN CẤP: Tài xế " + driverName + " (" + vehiclePlate + ") đã tự ý mở cửa thùng xe lô "
+                        + batchCode + " khi chưa tới điểm đích và chưa có lệnh phê duyệt của Admin!");
+        alertPayload.put("timestamp", Instant.now().toString());
 
-            messagingTemplate.convertAndSend("/topic/batch-status", alertPayload);
-            messagingTemplate.convertAndSend("/topic/alerts", alertPayload);
+        messagingTemplate.convertAndSend("/topic/batch-status", alertPayload);
+        messagingTemplate.convertAndSend("/topic/alerts", alertPayload);
 
-            return ResponseEntity.ok(Map.of(
-                    "status", "UNAUTHORIZED_DOOR_OPEN",
-                    "doorOpen", true,
-                    "unauthorized", true,
-                    "message",
-                    "CẢNH BÁO VI PHẠM AN NINH CHUỖI LẠNH: Đã ghi nhận hành vi mở cửa thùng xe khi chưa được phép và gửi báo động khẩn cấp đến Admin!",
-                    "batch", batch));
-        }
-
-        return ResponseEntity.badRequest().body(Map.of(
-                "status", "CONFIRMATION_REQUIRED",
-                "message", "Xe chưa đến điểm đích và chưa có lệnh phê duyệt của Admin!"));
+        return ResponseEntity.ok(Map.of(
+                "status", "UNAUTHORIZED_DOOR_OPEN",
+                "doorOpen", true,
+                "tripPaused", pausedMidTrip,
+                "pausedProgress", frozenProgress,
+                "accumulatedTravelMs", frozenAccumulatedMs,
+                "unauthorized", true,
+                "message",
+                "CẢNH BÁO VI PHẠM AN NINH CHUỖI LẠNH: Đã ghi nhận hành vi mở cửa thùng xe khi chưa được phép, dừng xe và gửi báo động khẩn cấp đến Admin!",
+                "batch", batch));
     }
 
     @PostMapping("/iot/sync-profile")
     public ResponseEntity<?> syncProfileToTruckAndEsp32(@RequestBody Map<String, String> body) {
-        String batchCode = body.getOrDefault("batchCode", "LOT-VEG-2026-001");
-        String deviceId = body.getOrDefault("deviceId", "ESP32-MULTI-01");
-
+        String batchCode = safeTrim(body, "batchCode");
+        if (batchCode.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "BATCH_CODE_REQUIRED",
+                    "message", "Vui lòng cung cấp mã lô hàng cần đồng bộ OTA!"));
+        }
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
-        String categoryCode = batchOpt.map(FoodBatchDocument::getCategory)
-                .orElse(body.getOrDefault("categoryCode", "VEG_FRUIT"));
-        String vehiclePlate = batchOpt
-                .map(b -> String.valueOf(b.getTransportJourney().getOrDefault("vehicle_plate", "")))
-                .filter(v -> !v.isEmpty())
-                .orElse(body.getOrDefault("vehiclePlate", "49C-567.89"));
+        if (batchOpt.isEmpty()) {
+            return ResponseEntity.status(404).body(Map.of(
+                    "error", "BATCH_NOT_FOUND",
+                    "message", "Không tìm thấy lô hàng " + batchCode + " để đồng bộ cấu hình ESP32!"));
+        }
+        FoodBatchDocument batch = batchOpt.get();
+        Authentication syncAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(syncAuth, "PRODUCER") && !isAdmin(syncAuth) && !isProducerOwner(syncAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of("error", "ACCESS_DENIED"));
+        }
+        if (hasRole(syncAuth, "LOGISTICS_DRIVER") && !isAdmin(syncAuth) && !isDriverAssigned(syncAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of("error", "ACCESS_DENIED"));
+        }
+        String categoryCode = batch.getCategory() != null ? batch.getCategory() : safeTrim(body, "categoryCode");
+        String vehiclePlate = safeTrim(batch.getTransportJourney(), "vehicle_plate");
+        if (vehiclePlate.isEmpty()) {
+            vehiclePlate = safeTrim(body, "vehiclePlate");
+        }
+        String existingDev = safeTrim(batch.getTransportJourney(), "iot_device_id");
+        String requestedDev = safeTrim(body, "deviceId", existingDev);
+        if ("SENSOR-STORAGE-FARM".equalsIgnoreCase(requestedDev) || "NULL".equalsIgnoreCase(requestedDev)) {
+            requestedDev = "";
+        }
+        if (vehiclePlate.isEmpty() && requestedDev.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "NO_VEHICLE_DEVICE_ASSIGNED",
+                    "message", "Lô hàng " + batchCode + " chưa được gán xe tải lạnh hoặc mã thiết bị IoT nên không thể đồng bộ OTA!"));
+        }
+        String deviceId = MqttIngestionService.deriveDeviceId(requestedDev, vehiclePlate, batchCode);
+        batch.getTransportJourney().put("iot_device_id", deviceId);
+        blockchainService.saveFoodBatch(batch);
 
-        // Không tự động chuyển trạng thái lô hàng sang IN_TRANSIT hoặc ghi đè biển số
-        // xe khi chỉ đồng bộ OTA!
-        batchOpt.ifPresent(b -> {
-            b.getTransportJourney().put("iot_device_id", deviceId);
-            blockchainService.saveFoodBatch(b);
-        });
-
-        String productName = batchOpt.map(FoodBatchDocument::getProductName).orElse(null);
         Map<String, Object> otaCommand = mqttService.syncDynamicProfileToEsp32(batchCode, categoryCode, vehiclePlate,
-                deviceId, productName);
+                deviceId, batch.getProductName());
 
         return ResponseEntity.ok(Map.of(
                 "status", "OTA_SYNCED",
@@ -1283,12 +2730,27 @@ public class SupplyChainWorkflowController {
 
     @PostMapping("/iot/command")
     public ResponseEntity<?> sendDownlinkRelayCommand(@RequestBody Map<String, String> payload) {
-        String deviceId = payload.getOrDefault("deviceId", "ESP32-MULTI-01");
-        String action = payload.getOrDefault("action", "RELAY_ON");
-        String reason = payload.getOrDefault("reason", "Manual Remote Actuation from Dashboard");
+        String deviceId = safeTrim(payload, "deviceId");
+        if (deviceId.isEmpty() || "SENSOR-STORAGE-FARM".equalsIgnoreCase(deviceId)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "DEVICE_ID_REQUIRED",
+                    "message", "Lô hàng chưa được gán thiết bị IoT hợp lệ (iot_device_id)!"));
+        }
+        String action = safeTrim(payload, "action", "RELAY_ON").toUpperCase();
+        String reason = safeTrim(payload, "reason", "Manual Remote Actuation from Dashboard");
 
-        String cmdJson = String.format("{\"command\":\"%s\",\"action\":\"%s\",\"reason\":\"%s\",\"timestamp\":\"%s\"}",
-                action, action, reason, Instant.now().toString());
+        String cmdJson;
+        try {
+            Map<String, Object> cmdMap = new LinkedHashMap<>();
+            cmdMap.put("command", action);
+            cmdMap.put("action", action);
+            cmdMap.put("reason", reason);
+            cmdMap.put("timestamp", Instant.now().toString());
+            cmdJson = objectMapper.writeValueAsString(cmdMap);
+        } catch (Exception e) {
+            return ResponseEntity.badRequest().body(Map.of("error", "INVALID_COMMAND_PAYLOAD"));
+        }
         mqttService.sendDownlinkCommand(deviceId, cmdJson);
 
         return ResponseEntity.ok(Map.of(
@@ -1308,21 +2770,14 @@ public class SupplyChainWorkflowController {
     public ResponseEntity<?> getLatestTelemetryByBatch(@PathVariable String batchCode) {
         List<SensorTelemetryDto> list = cassandraService.getTelemetryByBatch(batchCode);
         if (list.isEmpty()) {
-            SensorTelemetryDto fallback = new SensorTelemetryDto();
-            fallback.setBatchCode(batchCode);
-            fallback.setDeviceId("ESP32-MULTI-01");
-            fallback.setVehicleId("49C-567.89");
-            fallback.setCategoryCode("VEG_FRUIT");
-            fallback.setTemperature(9.5);
-            fallback.setHumidity(90.0);
-            fallback.setGasType("C2H4");
-            fallback.setGasPpm(0.0);
-            fallback.setWeightKg(0.0);
-            fallback.setDoorOpen(false);
-            fallback.setRelayCooling(false);
-            fallback.setAlertTriggered("NORMAL");
-            fallback.setTimestamp(Instant.now());
-            return ResponseEntity.ok(fallback);
+            Map<String, Object> emptyRes = new LinkedHashMap<>();
+            emptyRes.put("batchCode", batchCode);
+            emptyRes.put("hasData", false);
+            emptyRes.put("temperature", null);
+            emptyRes.put("humidity", null);
+            emptyRes.put("gasPpm", null);
+            emptyRes.put("message", "Chưa có dữ liệu cảm biến cho lô hàng " + batchCode);
+            return ResponseEntity.ok(emptyRes);
         }
         return ResponseEntity.ok(list.get(0));
     }
@@ -1332,7 +2787,6 @@ public class SupplyChainWorkflowController {
         return ResponseEntity.ok(blockchainService.verifyChainIntegrity(batchCode));
     }
 
-    // Phase 4: Inbound QC Audit & AI TTI Engine
     @GetMapping("/qc/audit/{batchCode}")
     public ResponseEntity<?> auditBatchAtInboundGate(@PathVariable String batchCode) {
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
@@ -1340,20 +2794,62 @@ public class SupplyChainWorkflowController {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
-        StorageProfile profile = profileRepository.findById(batch.getCategory()).orElse(null);
+        StorageProfile profile = profileRepository
+                .findById(MqttIngestionService.normalizeCategoryAlias(batch.getCategory())).orElse(null);
         List<SensorTelemetryDto> history = cassandraService.getTelemetryByBatch(batchCode);
         List<String> merkleLeaves = cassandraService.buildMerkleLeavesForBatch(batchCode);
         String merkleRoot = blockchainService.computeMerkleRoot(merkleLeaves);
 
         Map<String, Object> aiEvaluation = aiService.evaluateBatchFreshnessAndTti(batchCode, profile, history);
+        Map<String, Object> chainVerify = blockchainService.verifyChainIntegrity(batchCode);
+        boolean chainValid = Boolean.TRUE.equals(chainVerify.get("chainValid"));
+
+        List<BlockchainBlock> chainBlocks = blockchainService.getChainByBatch(batchCode);
+        Optional<BlockchainBlock> anchoredBlock = chainBlocks.stream()
+                .filter(b -> "TRUCK_ARRIVED_AT_SUPERMARKET".equals(b.getEventType())
+                        || "COLD_CHAIN_IOT_SYNCED".equals(b.getEventType())
+                        || "INBOUND_QC_SMART_CONTRACT_APPROVED".equals(b.getEventType()))
+                .reduce((first, second) -> second);
+        boolean merkleAnchored = anchoredBlock.isPresent() && !history.isEmpty();
+        Boolean merkleValid = merkleAnchored
+                ? (chainValid && merkleRoot.equals(anchoredBlock.get().getMerkleRoot()))
+                : null;
+
+        List<Map<String, Object>> doorViolations = new ArrayList<>();
+        if (batch.getTransportJourney() != null && batch.getTransportJourney().get("door_violations") instanceof List<?> dvList) {
+            for (Object item : dvList) {
+                if (item instanceof Map<?, ?> m) {
+                    Map<String, Object> copy = new LinkedHashMap<>();
+                    m.forEach((k, v) -> copy.put(String.valueOf(k), v));
+                    doorViolations.add(copy);
+                }
+            }
+        }
+        if (doorViolations.isEmpty()) {
+            for (BlockchainBlock blk : blockchainService.getChainByBatch(batchCode)) {
+                if ("UNAUTHORIZED_DOOR_OPEN_BREACH".equalsIgnoreCase(blk.getEventType())) {
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("timestamp", blk.getTimestamp() != null ? blk.getTimestamp().toString() : "");
+                    entry.put("batchCode", batchCode);
+                    entry.put("driverName", blk.getActor() != null ? blk.getActor() : "");
+                    entry.put("source", "BLOCKCHAIN_AUDIT");
+                    entry.put("reason", "Mở cửa thùng xe trái phép khi đang vận chuyển");
+                    doorViolations.add(entry);
+                }
+            }
+        }
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("batch", batch);
         res.put("storageProfile", profile);
         res.put("telemetryCount", history.size());
+        res.put("doorViolations", doorViolations);
+        res.put("unauthorizedDoorCount", doorViolations.size());
         res.put("merkleRoot", merkleRoot);
         res.put("merkle_root", merkleRoot);
-        res.put("merkle_valid", true);
+        res.put("merkleAnchored", merkleAnchored);
+        res.put("merkle_valid", merkleValid);
+        res.put("merkleValid", merkleValid);
         res.put("ttiScore", aiEvaluation.get("ttiFreshnessScore"));
         res.put("freshness_score", aiEvaluation.get("ttiFreshnessScore"));
         res.put("remainingShelfLifeHours", aiEvaluation.get("remainingShelfLifeHours"));
@@ -1364,7 +2860,7 @@ public class SupplyChainWorkflowController {
         res.put("history", history.stream().limit(25).collect(Collectors.toList()));
         res.put("aiTtiEvaluation", aiEvaluation);
         res.put("recentTelemetry", history.stream().limit(25).collect(Collectors.toList()));
-        res.put("blockchainVerification", blockchainService.verifyChainIntegrity(batchCode));
+        res.put("blockchainVerification", chainVerify);
         return ResponseEntity.ok(res);
     }
 
@@ -1376,29 +2872,125 @@ public class SupplyChainWorkflowController {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
-        String inspector = String.valueOf(qcPayload.getOrDefault("inspector", "Trần Minh Khoa (QA/QC)"));
-        String decision = String.valueOf(qcPayload.getOrDefault("decision", "ACCEPTED")).toUpperCase();
-        String supermarketName = String.valueOf(qcPayload.getOrDefault("supermarketName", "Siêu Thị Co.opmart Quận 7"));
-        double nitrateTestPpm = ((Number) qcPayload.getOrDefault("nitratePpm", 15.0)).doubleValue();
-        String microbioResult = String.valueOf(qcPayload.getOrDefault("microbiologicalTest", "Âm tính (Đạt QCVN)"));
+        String currentSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if ("CREATED".equals(currentSt) || "ASSIGNED_PENDING".equals(currentSt)
+                || "READY_FOR_PICKUP".equals(currentSt) || "IN_TRANSIT".equals(currentSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "BATCH_NOT_ARRIVED_YET",
+                    "message", "Lô hàng " + batchCode + " đang ở trạng thái " + formatStatusVi(currentSt)
+                            + " (chưa bàn giao tới cổng kho siêu thị). Vui lòng chờ tài xế hoàn tất chuyến xe trước khi KCS nghiệm thu!"));
+        }
+        if ("ON_SHELF".equals(currentSt) || "SOLD".equals(currentSt)
+                || "QC_ACCEPTED".equals(currentSt) || "QC_REJECTED".equals(currentSt)
+                || currentSt.contains("RECALL")) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "BATCH_ALREADY_PROCESSED",
+                    "message", "Lô hàng " + batchCode + " đang ở trạng thái " + formatStatusVi(currentSt)
+                            + ", không thể ký nghiệm thu lại!"));
+        }
 
-        StorageProfile profile = profileRepository.findById(batch.getCategory()).orElse(null);
+        String inspector = safeTrim(qcPayload, "inspector");
+        if (inspector.isEmpty()) {
+            Authentication qcAuth = SecurityContextHolder.getContext().getAuthentication();
+            inspector = isAuthenticated(qcAuth) ? qcAuth.getName() : "KCS Inspector";
+        }
+        String decision = safeTrim(qcPayload, "decision", "ACCEPTED").toUpperCase();
+        boolean accepted;
+        if ("ACCEPTED".equals(decision) || "ACCEPT".equals(decision)
+                || "APPROVE".equals(decision) || "APPROVED".equals(decision)) {
+            accepted = true;
+        } else if ("REJECTED".equals(decision) || "REJECT".equals(decision)) {
+            accepted = false;
+        } else {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_QC_DECISION",
+                    "message", "Quyết định kiểm định (decision) chỉ chấp nhận ACCEPTED hoặc REJECTED!"));
+        }
+        String existingDest = safeTrim(batch.getTransportJourney(), "destination_store");
+        String supermarketName = safeTrim(qcPayload, "supermarketName",
+                existingDest.isEmpty() ? "Co.opmart Huỳnh Tấn Phát (Quận 7)" : existingDest);
+
+        StorageProfile profile = profileRepository
+                .findById(MqttIngestionService.normalizeCategoryAlias(batch.getCategory())).orElse(null);
         List<SensorTelemetryDto> history = cassandraService.getTelemetryByBatch(batchCode);
         Map<String, Object> aiEval = aiService.evaluateBatchFreshnessAndTti(batchCode, profile, history);
 
-        boolean accepted = "ACCEPTED".equalsIgnoreCase(decision) || "ACCEPT".equalsIgnoreCase(decision)
-                || "APPROVE".equalsIgnoreCase(decision) || "APPROVED".equalsIgnoreCase(decision);
+        if (accepted) {
+            if (profile == null) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "MISSING_STORAGE_PROFILE",
+                        "message", "Không tìm thấy cấu hình StorageProfile cho danh mục " + batch.getCategory()
+                                + " để xác thực ngưỡng TTI!"));
+            }
+            if (history.isEmpty()) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "MISSING_COLD_CHAIN_TELEMETRY",
+                        "message", "Smart Contract từ chối ký duyệt: Lô hàng " + batchCode
+                                + " chưa có bất kỳ dữ liệu cảm biến chuỗi lạnh nào (0 mẫu đo)!"));
+            }
+            Map<String, Object> chainCheck = blockchainService.verifyChainIntegrity(batchCode);
+            if (!Boolean.TRUE.equals(chainCheck.get("chainValid"))) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "LEDGER_INTEGRITY_FAILED",
+                        "message", "Smart Contract từ chối ký duyệt: Chuỗi khối Blockchain / chữ ký số lô "
+                                + batchCode + " không hợp lệ!"));
+            }
+            List<String> merkleLeaves = cassandraService.buildMerkleLeavesForBatch(batchCode);
+            String currentMerkleRoot = blockchainService.computeMerkleRoot(merkleLeaves);
+            Optional<BlockchainBlock> anchoredBlock = blockchainService.getChainByBatch(batchCode).stream()
+                    .filter(b -> "TRUCK_ARRIVED_AT_SUPERMARKET".equals(b.getEventType())
+                            || "COLD_CHAIN_IOT_SYNCED".equals(b.getEventType()))
+                    .reduce((first, second) -> second);
+            if (anchoredBlock.isEmpty() || !currentMerkleRoot.equals(anchoredBlock.get().getMerkleRoot())) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "MERKLE_INTEGRITY_FAILED",
+                        "message", "Smart Contract từ chối ký duyệt: Merkle Root dữ liệu cảm biến không khớp khối neo hành trình xe lạnh!"));
+            }
+            Object ttiObj = aiEval.get("ttiFreshnessScore");
+            if (!(ttiObj instanceof Number ttiVal) || ttiVal.doubleValue() < 50.0) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "error", "SMART_CONTRACT_TTI_BELOW_THRESHOLD",
+                        "ttiFreshnessScore", ttiObj,
+                        "message", "Smart Contract tự động KHÓA ký duyệt nhập kho: Độ tươi TTI ("
+                                + ttiObj + "%) không đạt ngưỡng an toàn 50%! Vui lòng phát lệnh thu hồi."));
+            }
+        }
         batch.setStatus(accepted ? "QC_ACCEPTED" : "RECALL_PENDING_PRODUCER");
+
+        String microbioResult = qcPayload.containsKey("microbiologicalTest")
+                ? String.valueOf(qcPayload.get("microbiologicalTest"))
+                : (accepted ? "Đạt chuẩn An toàn Vi sinh & Cảm quan QCVN"
+                        : "Không đạt tiêu chuẩn nhập kho (Phát lệnh thu hồi)");
 
         Map<String, Object> qcRecord = new LinkedHashMap<>();
         qcRecord.put("inspector", inspector);
         qcRecord.put("decision", accepted ? "ACCEPTED" : "REJECTED");
         qcRecord.put("supermarketName", supermarketName);
-        qcRecord.put("nitrateTestPpm", nitrateTestPpm);
+        if (qcPayload.get("nitratePpm") instanceof Number nPpm) {
+            qcRecord.put("nitrateTestPpm", nPpm.doubleValue());
+        } else if (qcPayload.get("nitrateTestPpm") instanceof Number nPpm2) {
+            qcRecord.put("nitrateTestPpm", nPpm2.doubleValue());
+        }
         qcRecord.put("microbiologicalTest", microbioResult);
         qcRecord.put("ttiFreshnessScore", aiEval.get("ttiFreshnessScore"));
         qcRecord.put("remainingShelfLifeHours", aiEval.get("remainingShelfLifeHours"));
-        String reason = String.valueOf(qcPayload.getOrDefault("reason", qcPayload.getOrDefault("inspectorNotes", "Kiểm định không đạt chuẩn chất lượng / vi phạm an toàn chuỗi lạnh")));
+        String defaultReason = accepted
+                ? "Đạt chuẩn chuỗi lạnh & Merkle Root hợp lệ - Cho phép nhập kho xếp kệ FEFO"
+                : "Kiểm định không đạt chuẩn chất lượng / vi phạm an toàn chuỗi lạnh";
+        String reason = String
+                .valueOf(qcPayload.getOrDefault("reason", qcPayload.getOrDefault("inspectorNotes", defaultReason)))
+                .trim();
+        if (reason.isEmpty()) {
+            reason = defaultReason;
+        }
         qcRecord.put("reason", reason);
         qcRecord.put("signedAt", Instant.now().toString());
         batch.setQcInspection(qcRecord);
@@ -1407,24 +2999,49 @@ public class SupplyChainWorkflowController {
                 batch.setDynamicAttributes(new LinkedHashMap<>());
             }
             batch.getDynamicAttributes().put("recall_reason", reason);
+            List<String> rejectedSerials = new ArrayList<>();
+            for (FoodBatchDocument.ItemQrSerial item : batch.getItemQrSerials()) {
+                item.setStatus("RECALLED_BLACKLISTED");
+                rejectedSerials.add(item.getSerialCode());
+            }
+            redisService.blacklistRecalledSerials(batchCode, rejectedSerials);
+            redisService.removeFromFefoQueue(batch.getCategory(), batchCode);
+            neo4jService.executeEmergencyRecall(batchCode, reason);
+            for (OrderItem oi : orderItemRepository.findByBatchCode(batchCode)) {
+                oi.setStatus("RECALLED_BLACKLISTED");
+                orderItemRepository.save(oi);
+            }
         }
         blockchainService.saveFoodBatch(batch);
+
+        String resolvedActorRole = String.valueOf(qcPayload.getOrDefault("actorRole", "")).trim().toUpperCase();
+        if (resolvedActorRole.isEmpty()) {
+            Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+            if (auth != null && auth.getAuthorities() != null) {
+                if (auth.getAuthorities().stream()
+                        .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()))) {
+                    resolvedActorRole = "ADMIN";
+                }
+            }
+        }
+        if (resolvedActorRole.isEmpty()) {
+            resolvedActorRole = "QC_INSPECTOR";
+        }
 
         List<String> merkleLeaves = cassandraService.buildMerkleLeavesForBatch(batchCode);
         BlockchainBlock qcBlock = blockchainService.mintBlock(
                 batchCode,
                 accepted ? "INBOUND_QC_SMART_CONTRACT_APPROVED" : "INBOUND_QC_SMART_CONTRACT_REJECTED",
                 inspector,
-                "QC_INSPECTOR",
+                resolvedActorRole,
                 qcRecord,
                 merkleLeaves);
 
-        String vehiclePlate = String.valueOf(batch.getTransportJourney().getOrDefault("vehicle_plate", "49C-567.89"));
-        if (accepted) {
+        String vehiclePlate = String.valueOf(batch.getTransportJourney().getOrDefault("vehicle_plate", "")).trim();
+        if (accepted && !vehiclePlate.isEmpty()) {
             neo4jService.recordTruckDeliveryToStore(batchCode, vehiclePlate, supermarketName);
         }
 
-        // Phát sự kiện đồng bộ toàn hệ thống qua WebSocket để Quản lý Kệ và Nông trại tự động cập nhật ngay
         Map<String, Object> wsPayload = new LinkedHashMap<>();
         wsPayload.put("batchCode", batchCode);
         wsPayload.put("status", batch.getStatus());
@@ -1444,24 +3061,60 @@ public class SupplyChainWorkflowController {
 
     @PostMapping("/batches/{batchCode}/confirm-recall")
     public ResponseEntity<?> confirmRecallByProducer(@PathVariable String batchCode,
-                                                     @RequestBody(required = false) Map<String, String> body) {
+            @RequestBody(required = false) Map<String, String> body) {
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
         if (batchOpt.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
-        String producerName = body != null && body.containsKey("producerName") ? body.get("producerName") : batch.getFarmName();
-        String farmNote = body != null && body.containsKey("note") ? body.get("note") : "Nông trại đã xác nhận lệnh thu hồi và tiếp nhận xử lý lô hàng tại gốc.";
+        Authentication recallAuth = SecurityContextHolder.getContext().getAuthentication();
+        if (hasRole(recallAuth, "PRODUCER") && !isAdmin(recallAuth) && !isProducerOwner(recallAuth, batch)) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "ACCESS_DENIED",
+                    "message", "Bạn không có quyền xác nhận thu hồi cho lô hàng thuộc nông trại khác!"));
+        }
+        String producerName = safeTrim(body, "producerName",
+                batch.getFarmName() != null && !batch.getFarmName().isBlank() ? batch.getFarmName() : "Nông trại gốc");
+        String farmNote = safeTrim(body, "note",
+                "Nông trại đã xác nhận lệnh thu hồi và tiếp nhận xử lý lô hàng tại gốc.");
 
         batch.setStatus("RECALLED");
+        if (batch.getDynamicAttributes() == null) {
+            batch.setDynamicAttributes(new LinkedHashMap<>());
+        }
         batch.getDynamicAttributes().put("recall_confirmed_by_farm", true);
         batch.getDynamicAttributes().put("recall_confirmed_at", Instant.now().toString());
         batch.getDynamicAttributes().put("farm_recall_note", farmNote);
+        if (batch.getTransportJourney() != null) {
+            batch.getTransportJourney().put("status", "RECALLED");
+        }
 
+        List<String> recalledSerials = new ArrayList<>();
         for (FoodBatchDocument.ItemQrSerial item : batch.getItemQrSerials()) {
             item.setStatus("RECALLED_BLACKLISTED");
+            recalledSerials.add(item.getSerialCode());
         }
         blockchainService.saveFoodBatch(batch);
+        redisService.blacklistRecalledSerials(batchCode, recalledSerials);
+        redisService.removeFromFefoQueue(batch.getCategory(), batchCode);
+        neo4jService.executeEmergencyRecall(batchCode, farmNote);
+        for (OrderItem oi : orderItemRepository.findByBatchCode(batchCode)) {
+            oi.setStatus("RECALLED_BLACKLISTED");
+            orderItemRepository.save(oi);
+        }
+        blockchainService.removeDriverTripByBatchCode(batchCode);
+        try {
+            String devId = MqttIngestionService.deriveDeviceId(
+                    batch.getTransportJourney() != null
+                            ? String.valueOf(batch.getTransportJourney().getOrDefault("iot_device_id", ""))
+                            : "",
+                    batch.getTransportJourney() != null
+                            ? String.valueOf(batch.getTransportJourney().getOrDefault("vehicle_plate", ""))
+                            : "",
+                    batchCode);
+            mqttService.resetEsp32ToStandby(devId, batchCode);
+        } catch (Exception ignored) {
+        }
 
         BlockchainBlock block = blockchainService.mintBlock(
                 batchCode,
@@ -1473,10 +3126,8 @@ public class SupplyChainWorkflowController {
                         "batchCode", batchCode,
                         "farmName", batch.getFarmName(),
                         "note", farmNote,
-                        "confirmedAt", Instant.now().toString()
-                ),
-                cassandraService.buildMerkleLeavesForBatch(batchCode)
-        );
+                        "confirmedAt", Instant.now().toString()),
+                cassandraService.buildMerkleLeavesForBatch(batchCode));
 
         Map<String, Object> wsPayload = new LinkedHashMap<>();
         wsPayload.put("batchCode", batchCode);
@@ -1484,16 +3135,18 @@ public class SupplyChainWorkflowController {
         wsPayload.put("event", "RECALL_CONFIRMED_BY_FARM");
         wsPayload.put("timestamp", Instant.now().toString());
         messagingTemplate.convertAndSend("/topic/batch-status", wsPayload);
+        messagingTemplate.convertAndSend("/topic/alerts", Map.of(
+                "batchCode", batchCode,
+                "breachType", "RECALL_CONFIRMED_BY_FARM (" + farmNote + ")",
+                "timestamp", Instant.now().toString()));
 
         return ResponseEntity.ok(Map.of(
                 "status", "RECALLED",
                 "batchCode", batchCode,
                 "message", "Nông trại đã xác nhận lệnh thu hồi lô hàng " + batchCode + " thành công!",
-                "block", block
-        ));
+                "block", block));
     }
 
-    // Phase 5: Smart Shelf Allocation (Redis ZSET) & POS Checkout (Redlock)
     @PostMapping("/shelf/stock/{batchCode}")
     public ResponseEntity<?> stockBatchOnSmartShelfFefo(@PathVariable String batchCode,
             @RequestBody Map<String, Object> body) {
@@ -1502,21 +3155,39 @@ public class SupplyChainWorkflowController {
             return ResponseEntity.notFound().build();
         }
         FoodBatchDocument batch = batchOpt.get();
+        String currentSt = batch.getStatus() != null ? batch.getStatus().trim().toUpperCase() : "";
+        if (!"QC_ACCEPTED".equals(currentSt) && !"ON_SHELF".equals(currentSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "INVALID_BATCH_STATE_FOR_SHELF",
+                    "message", "Lô hàng " + batchCode + " đang ở trạng thái " + formatStatusVi(currentSt)
+                            + ". Chỉ các lô hàng đã qua KCS nghiệm thu đạt mới được xếp lên quầy kệ!"));
+        }
         String shelfName = String
                 .valueOf(body.getOrDefault("shelfName", "Kệ Lạnh Thông Minh FEFO #" + batch.getCategory()));
         String staffName = String
-                .valueOf(body.getOrDefault("staffName", body.getOrDefault("operatorName", "Trần Thị Mai"))).trim();
+                .valueOf(body.getOrDefault("staffName", body.getOrDefault("operatorName", ""))).trim();
         if (staffName.isEmpty()) {
-            staffName = "Trần Thị Mai";
+            Authentication shelfAuth = SecurityContextHolder.getContext().getAuthentication();
+            staffName = (shelfAuth != null && shelfAuth.isAuthenticated() && !"anonymousUser".equalsIgnoreCase(shelfAuth.getName()))
+                    ? shelfAuth.getName() : "Shelf Operator";
         }
         String actorDisplay = staffName + " (Kệ hàng " + shelfName + ")";
 
-        StorageProfile profile = profileRepository.findById(batch.getCategory()).orElse(null);
+        StorageProfile profile = profileRepository
+                .findById(MqttIngestionService.normalizeCategoryAlias(batch.getCategory())).orElse(null);
         List<SensorTelemetryDto> history = cassandraService.getTelemetryByBatch(batchCode);
         Map<String, Object> aiEval = aiService.evaluateBatchFreshnessAndTti(batchCode, profile, history);
-        double remHours = ((Number) aiEval.get("remainingShelfLifeHours")).doubleValue();
+        double remHours = aiEval.get("remainingShelfLifeHours") instanceof Number n
+                ? n.doubleValue()
+                : (profile != null && profile.getBaseShelfLifeHours() != null
+                        ? profile.getBaseShelfLifeHours().doubleValue() : 168.0);
 
         batch.setStatus("ON_SHELF");
+        batch.getShelfAllocation().put("shelf_name", shelfName);
+        batch.getShelfAllocation().put("staff_name", staffName);
+        batch.getShelfAllocation().put("stocked_at", Instant.now().toString());
+        batch.getShelfAllocation().put("remaining_hours", remHours);
         List<String> serials = new ArrayList<>();
         for (FoodBatchDocument.ItemQrSerial item : batch.getItemQrSerials()) {
             if ("GENERATED".equals(item.getStatus())) {
@@ -1526,23 +3197,24 @@ public class SupplyChainWorkflowController {
         }
         blockchainService.saveFoodBatch(batch);
 
-        // Cập nhật Redis Sorted Set `fefo:shelf:{category}`
         redisService.updateFefoPriorityQueue(batch.getCategory(), batchCode, remHours);
 
-        // Cập nhật Neo4j `(Batch)-[:STOCKED_AT]->(Shelf)`
         neo4jService.recordBatchStockedOnShelf(batchCode, shelfName, serials);
 
-        // Đúc Block #3 trên Sổ cái Blockchain
         BlockchainBlock shelfBlock = blockchainService.mintBlock(
                 batchCode,
                 "SHELF_STOCKED_FEFO_ACTIVE",
                 actorDisplay,
                 "SHELF_OPERATOR",
-                Map.of("shelfName", shelfName, "staffName", staffName, "remainingShelfLifeHours", remHours, "stockedItemCount", serials.size()),
+                Map.of(
+                        "shelfName", shelfName,
+                        "staffName", staffName,
+                        "remainingShelfLifeHours", remHours,
+                        "unitCount", batch.getUnitCount() != null ? batch.getUnitCount() : serials.size(),
+                        "packageCount", batch.getPackageCount() != null ? batch.getPackageCount() : 1,
+                        "stockedItemCount", serials.size()),
                 cassandraService.buildMerkleLeavesForBatch(batchCode));
 
-        // Phát sự kiện đồng bộ toàn hệ thống qua WebSocket để Quản lý Kệ, POS, Admin tự
-        // động cập nhật
         Map<String, Object> wsPayload = new LinkedHashMap<>();
         wsPayload.put("batchCode", batchCode);
         wsPayload.put("status", "ON_SHELF");
@@ -1551,62 +3223,273 @@ public class SupplyChainWorkflowController {
         wsPayload.put("timestamp", Instant.now().toString());
         messagingTemplate.convertAndSend("/topic/batch-status", wsPayload);
 
+        double nominalHoursForShelf = (profile != null && profile.getBaseShelfLifeHours() != null)
+                ? profile.getBaseShelfLifeHours().doubleValue()
+                : ((profile != null && profile.getShelfLifeDays() != null) ? profile.getShelfLifeDays() * 24.0 : 168.0);
         return ResponseEntity.ok(Map.of(
                 "batchCode", batchCode,
                 "shelfName", shelfName,
                 "remainingShelfLifeHours", remHours,
-                "fefoQueueForCategory", redisService.getFefoSortedBatches(batch.getCategory()),
+                "fefoQueueForCategory", redisService.getFefoSortedBatches(batch.getCategory(), nominalHoursForShelf),
                 "stockedSerials", serials,
                 "block", shelfBlock));
     }
 
+    private Map<String, List<Map<String, Object>>> buildProfileAwareFefoQueues() {
+        Map<String, List<Map<String, Object>>> raw = redisService.getAllFefoQueues();
+        Map<String, StorageProfile> profMap = profileRepository.findAll().stream()
+                .collect(Collectors.toMap(p -> p.getCategoryCode().toUpperCase(), p -> p, (a, b) -> a));
+        if (raw.isEmpty()) {
+            for (FoodBatchDocument b : blockchainService.findAllBatches()) {
+                if ("ON_SHELF".equalsIgnoreCase(b.getStatus())) {
+                    String cat = MqttIngestionService.normalizeCategoryAlias(b.getCategory());
+                    StorageProfile prof = profMap.get(cat);
+                    double remH = (b.getShelfAllocation() != null && b.getShelfAllocation().get("remaining_hours") instanceof Number rh)
+                            ? rh.doubleValue()
+                            : (prof != null && prof.getBaseShelfLifeHours() != null ? prof.getBaseShelfLifeHours().doubleValue() : 168.0);
+                    redisService.updateFefoPriorityQueue(cat, b.getBatchCode(), remH);
+                }
+            }
+            raw = redisService.getAllFefoQueues();
+        }
+        Map<String, List<Map<String, Object>>> enriched = new LinkedHashMap<>();
+        for (Map.Entry<String, List<Map<String, Object>>> entry : raw.entrySet()) {
+            String key = entry.getKey();
+            String cat = MqttIngestionService.normalizeCategoryAlias(key.replace("fefo:shelf:", ""));
+            StorageProfile prof = profMap.get(cat);
+            double nominalHours = (prof != null && prof.getBaseShelfLifeHours() != null)
+                    ? prof.getBaseShelfLifeHours().doubleValue()
+                    : ((prof != null && prof.getShelfLifeDays() != null) ? prof.getShelfLifeDays() * 24.0 : 0.0);
+            enriched.put(key, redisService.getFefoSortedBatches(cat, nominalHours));
+        }
+        return enriched;
+    }
+
     @GetMapping("/shelf/fefo")
     public ResponseEntity<Map<String, List<Map<String, Object>>>> getAllFefoShelfQueues() {
-        return ResponseEntity.ok(redisService.getAllFefoQueues());
+        return ResponseEntity.ok(buildProfileAwareFefoQueues());
     }
 
     @PostMapping("/pos/checkout")
     public ResponseEntity<?> posCheckoutItemWithRedlock(@RequestBody Map<String, String> body) {
-        String serialCode = body.getOrDefault("serialCode", "").trim();
-        String cashierId = body.getOrDefault("cashierId", "CASHIER-POS-01");
+        String serialCode = safeTrim(body, "serialCode");
+        if (serialCode.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "httpStatus", 400,
+                    "error", "SERIAL_CODE_REQUIRED",
+                    "message", "Vui lòng nhập hoặc quét mã tem sản phẩm (QR-ITEM-...)!"));
+        }
+        String cashierId = safeTrim(body, "cashierId");
+        if (cashierId.isEmpty()) {
+            Authentication posAuth = SecurityContextHolder.getContext().getAuthentication();
+            cashierId = isAuthenticated(posAuth) ? posAuth.getName() : "CASHIER";
+        }
+        if (cashierId.length() > 100) {
+            cashierId = cashierId.substring(0, 100);
+        }
 
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByQrOrSerial(serialCode);
-        Optional<FoodBatchDocument.ItemQrSerial> itemOpt = blockchainService.findItemSerial(serialCode);
-        String batchCode = batchOpt.map(FoodBatchDocument::getBatchCode).orElse("LOT-VEG-2026-001");
+        Optional<FoodBatchDocument.ItemQrSerial> itemOpt = batchOpt
+                .flatMap(b -> b.getItemQrSerials() != null ? b.getItemQrSerials().stream()
+                        .filter(it -> serialCode.equalsIgnoreCase(it.getSerialCode())).findFirst() : Optional.empty())
+                .or(() -> blockchainService.findItemSerial(serialCode));
+        if (batchOpt.isEmpty() && itemOpt.isEmpty()) {
+            return ResponseEntity.status(404).body(Map.of(
+                    "success", false,
+                    "httpStatus", 404,
+                    "fraudDetected", false,
+                    "error", "ITEM_NOT_FOUND",
+                    "serialCode", serialCode,
+                    "message", "Không tìm thấy mã tem sản phẩm '" + serialCode + "' trong cơ sở dữ liệu!"));
+        }
+
+        if (itemOpt.isEmpty()) {
+            String detectedBatch = batchOpt.map(FoodBatchDocument::getBatchCode).orElse(serialCode);
+            return ResponseEntity.status(400).body(Map.of(
+                    "success", false,
+                    "httpStatus", 400,
+                    "fraudDetected", false,
+                    "error", "MASTER_BATCH_QR_NOT_FOR_RETAIL_POS",
+                    "serialCode", serialCode,
+                    "batchCode", detectedBatch,
+                    "message", "Mã '" + serialCode
+                            + "' là Mã Lô Tổng (Master Batch QR), không phải tem bán lẻ! Vui lòng quét mã Tem Đơn Vị (QR-ITEM-...) trên từng khay/gói sản phẩm để thanh toán tại POS."));
+        }
+        String batchCode = batchOpt.map(FoodBatchDocument::getBatchCode)
+                .orElseGet(() -> itemOpt.map(FoodBatchDocument.ItemQrSerial::getBatchCode).orElse(""));
         String productName = batchOpt.map(FoodBatchDocument::getProductName).orElse("Sản phẩm Siêu thị");
-        double price = itemOpt.map(FoodBatchDocument.ItemQrSerial::getPrice)
+        String categoryCode = batchOpt.map(FoodBatchDocument::getCategory).orElse("VEG_FRUIT");
+        double defaultCatPrice = resolveDefaultCategoryPrice(categoryCode);
+        double originalPrice = batchOpt.map(FoodBatchDocument::getUnitPrice)
                 .filter(p -> p != null && p > 0)
-                .orElseGet(() -> batchOpt.map(b -> b.getUnitPrice() != null ? b.getUnitPrice() : 65000.0).orElse(65000.0));
+                .orElseGet(() -> itemOpt.map(FoodBatchDocument.ItemQrSerial::getPrice)
+                        .filter(p -> p != null && p > 0)
+                        .orElse(defaultCatPrice));
+        StorageProfile posProfile = profileRepository.findById(MqttIngestionService.normalizeCategoryAlias(categoryCode)).orElse(null);
+        List<SensorTelemetryDto> posTelemetry = cassandraService.getTelemetryByBatch(batchCode);
+        Map<String, Object> posAiEval = aiService.evaluateBatchFreshnessAndTti(batchCode, posProfile, posTelemetry);
+        Object ttiScoreObj = posAiEval.get("ttiFreshnessScore");
+        double discountPercent = posAiEval.get("suggestedDiscountPercent") instanceof Number dn ? dn.doubleValue() : 0.0;
+        double price = (discountPercent > 0 && discountPercent < 100.0)
+                ? Math.round(originalPrice * (1.0 - discountPercent / 100.0))
+                : originalPrice;
+        double itemWeightKg = batchOpt.map(FoodBatchDocument::getUnitWeightKg)
+                .filter(w -> w != null && w > 0)
+                .orElseGet(() -> itemOpt.map(FoodBatchDocument.ItemQrSerial::getWeightKg)
+                        .filter(w -> w != null && w > 0)
+                        .orElse(0.5));
 
-        Map<String, Object> posResult = redisService.processPosCheckoutWithRedlock(
-                serialCode, batchCode, productName, price, cashierId);
+        boolean recalledInDb = batchOpt.map(b -> {
+            String st = b.getStatus() != null ? b.getStatus().toUpperCase() : "";
+            return st.contains("RECALL") || "QC_REJECTED".equals(st);
+        }).orElse(false) || itemOpt.map(it -> {
+            String ist = it.getStatus() != null ? it.getStatus().toUpperCase() : "";
+            return ist.contains("RECALL") || ist.contains("BLACKLIST");
+        }).orElse(false);
 
-        int httpStatus = (int) posResult.getOrDefault("httpStatus", 200);
-        boolean success = Boolean.TRUE.equals(posResult.get("success"));
+        if (recalledInDb) {
+            redisService.blacklistRecalledSerials(batchCode, List.of(serialCode));
+            Map<String, Object> recallBlockRes = new LinkedHashMap<>();
+            recallBlockRes.put("success", false);
+            recallBlockRes.put("httpStatus", 403);
+            recallBlockRes.put("fraudDetected", true);
+            recallBlockRes.put("error", "RECALLED_ITEM_POS_LOCKED");
+            recallBlockRes.put("serialCode", serialCode);
+            recallBlockRes.put("batchCode", batchCode);
+            recallBlockRes.put("message", "KHẨN CẤP: Sản phẩm '" + serialCode + "' thuộc lô thu hồi " + batchCode + ". POS ĐÃ KHÓA THANH TOÁN!");
+            messagingTemplate.convertAndSend("/topic/pos-alerts", recallBlockRes);
+            return ResponseEntity.status(403).body(recallBlockRes);
+        }
 
-        if (success) {
-            blockchainService.findItemSerial(serialCode).ifPresent(item -> {
-                item.setStatus("SOLD_SEAL_VOID");
-                item.setSoldAt(Instant.now());
-                posResult.put("item", item);
-            });
+        if (ttiScoreObj instanceof Number ttiVal && ttiVal.doubleValue() < 50.0) {
+            Map<String, Object> spoiledRes = new LinkedHashMap<>();
+            spoiledRes.put("success", false);
+            spoiledRes.put("httpStatus", 422);
+            spoiledRes.put("fraudDetected", true);
+            spoiledRes.put("error", "TTI_SPOILED_REJECTED");
+            spoiledRes.put("serialCode", serialCode);
+            spoiledRes.put("batchCode", batchCode);
+            spoiledRes.put("ttiFreshnessScore", ttiVal.doubleValue());
+            spoiledRes.put("message", "Cảnh báo AI TTI (" + ttiVal.doubleValue()
+                    + "% < 50%): Thực phẩm đã suy giảm chất lượng dưới ngưỡng an toàn! Quầy POS TỪ CHỐI bán hàng.");
+            messagingTemplate.convertAndSend("/topic/pos-alerts", spoiledRes);
+            return ResponseEntity.status(422).body(spoiledRes);
+        }
 
-            // Kiểm tra số lượng tem chưa bán còn lại trong lô hàng
+        boolean soldInOrderTable = orderItemRepository.findBySerialCode(serialCode)
+                .map(oi -> {
+                    String st = oi.getStatus() != null ? oi.getStatus().toUpperCase() : "";
+                    return st.contains("SOLD") || st.contains("VOID");
+                }).orElse(false);
+        boolean soldInDb = itemOpt.map(it -> {
+            String ist = it.getStatus() != null ? it.getStatus().toUpperCase() : "";
+            return ist.contains("SOLD") || ist.contains("VOID");
+        }).orElse(false) || soldInOrderTable;
+
+        if (soldInDb) {
+            redisService.hydratePersistedSerials(List.of(serialCode), Collections.emptyList());
+            Map<String, Object> alreadySoldRes = new LinkedHashMap<>();
+            alreadySoldRes.put("success", false);
+            alreadySoldRes.put("httpStatus", 409);
+            alreadySoldRes.put("fraudDetected", true);
+            alreadySoldRes.put("error", "ALREADY_SOLD");
+            alreadySoldRes.put("serialCode", serialCode);
+            alreadySoldRes.put("batchCode", batchCode);
+            alreadySoldRes.put("message", "Cảnh báo: Tem sản phẩm '" + serialCode + "' đã được thanh toán và vô hiệu hóa (SOLD_SEAL_VOID) trước đó!");
+            messagingTemplate.convertAndSend("/topic/pos-alerts", alreadySoldRes);
+            return ResponseEntity.status(409).body(alreadySoldRes);
+        }
+
+        if (batchOpt.isPresent()) {
+            String bSt = batchOpt.get().getStatus() != null ? batchOpt.get().getStatus().trim().toUpperCase() : "";
+            if (!"ON_SHELF".equals(bSt) && !"STOCKED_SHELF".equals(bSt) && !"SOLD".equals(bSt)) {
+                return ResponseEntity.status(400).body(Map.of(
+                        "success", false,
+                        "httpStatus", 400,
+                        "fraudDetected", false,
+                        "error", "BATCH_NOT_ON_SHELF",
+                        "serialCode", serialCode,
+                        "batchCode", batchCode,
+                        "message", "Sản phẩm thuộc lô hàng " + batchCode + " hiện đang ở trạng thái " + formatStatusVi(bSt)
+                                + ", chưa được xếp lên quầy kệ siêu thị nên chưa thể quét thanh toán tại quầy thu ngân!"));
+            }
+        }
+
+        Map<String, Object> lockCheck = redisService.acquirePosLockAndCheckState(serialCode, batchCode, cashierId);
+        if (!Boolean.TRUE.equals(lockCheck.get("success"))) {
+            int lockHttp = (int) lockCheck.getOrDefault("httpStatus", 409);
+            messagingTemplate.convertAndSend("/topic/pos-alerts", lockCheck);
+            return ResponseEntity.status(lockHttp).body(lockCheck);
+        }
+
+        Map<String, Object> posResult = new LinkedHashMap<>();
+        try {
+            Instant soldNow = Instant.now();
+
+            OrderItem orderItem = orderItemRepository.findBySerialCode(serialCode)
+                    .orElseGet(() -> new OrderItem(
+                            UUID.randomUUID().toString(),
+                            serialCode,
+                            batchCode,
+                            categoryCode,
+                            productName,
+                            itemWeightKg,
+                            price,
+                            "SOLD_SEAL_VOID"));
+            orderItem.setPrice(price);
+            orderItem.setStatus("SOLD_SEAL_VOID");
+            orderItem.setCashierId(cashierId);
+            orderItem.setSoldAt(soldNow);
+            orderItemRepository.save(orderItem);
+
             boolean[] allSoldHolder = new boolean[] { false };
-            batchOpt.ifPresent(b -> {
-                long unsold = b.getItemQrSerials().stream()
-                        .filter(it -> !"SOLD_SEAL_VOID".equalsIgnoreCase(it.getStatus()) && !"VOID".equalsIgnoreCase(it.getStatus()) && !"RECALLED_BLACKLISTED".equalsIgnoreCase(it.getStatus()))
-                        .count();
-                if (unsold == 0 && !b.getItemQrSerials().isEmpty()) {
-                    b.setStatus("SOLD");
-                    allSoldHolder[0] = true;
+            FoodBatchDocument.ItemQrSerial updatedItem = null;
+            if (batchOpt.isPresent()) {
+                FoodBatchDocument b = batchOpt.get();
+                if (b.getItemQrSerials() != null) {
+                    for (FoodBatchDocument.ItemQrSerial it : b.getItemQrSerials()) {
+                        if (serialCode.equalsIgnoreCase(it.getSerialCode())) {
+                            it.setStatus("SOLD_SEAL_VOID");
+                            it.setPrice(price);
+                            it.setSoldAt(soldNow);
+                            updatedItem = it;
+                            break;
+                        }
+                    }
+                    long unsold = b.getItemQrSerials().stream()
+                            .filter(it -> !"SOLD_SEAL_VOID".equalsIgnoreCase(it.getStatus())
+                                    && !"VOID".equalsIgnoreCase(it.getStatus())
+                                    && !"RECALLED_BLACKLISTED".equalsIgnoreCase(it.getStatus()))
+                            .count();
+                    long soldCount = b.getItemQrSerials().stream()
+                            .filter(it -> "SOLD_SEAL_VOID".equalsIgnoreCase(it.getStatus())
+                                    || "VOID".equalsIgnoreCase(it.getStatus()))
+                            .count();
+                    int declaredUnits = b.getUnitCount() != null && b.getUnitCount() > 0
+                            ? b.getUnitCount()
+                            : b.getItemQrSerials().size();
+                    if ((unsold == 0 && !b.getItemQrSerials().isEmpty())
+                            || (declaredUnits > 0 && soldCount >= declaredUnits)) {
+                        b.setStatus("SOLD");
+                        allSoldHolder[0] = true;
+                        redisService.removeFromFefoQueue(b.getCategory(), b.getBatchCode());
+                    }
                 }
                 blockchainService.saveFoodBatch(b);
-            });
+            }
+
+            posResult.putAll(redisService.commitPosCheckoutToRedis(serialCode, batchCode, productName, price, cashierId));
+            if (updatedItem != null) {
+                posResult.put("item", updatedItem);
+            }
+            posResult.put("originalPriceVnd", originalPrice);
+            posResult.put("discountPercent", discountPercent);
+            posResult.put("finalPriceVnd", price);
 
             @SuppressWarnings("unchecked")
             Map<String, Object> receipt = (Map<String, Object>) posResult.get("receipt");
-            String receiptId = String.valueOf(receipt.get("receiptId"));
+            String receiptId = receipt != null ? String.valueOf(receipt.get("receiptId")) : ("POS-" + System.currentTimeMillis());
 
             neo4jService.recordPosCheckoutItem(batchCode, serialCode, receiptId);
 
@@ -1620,7 +3503,6 @@ public class SupplyChainWorkflowController {
             posResult.put("block", posBlock);
             posResult.put("isBatchSoldOut", allSoldHolder[0]);
 
-            // Phát sự kiện đồng bộ toàn hệ thống qua WebSocket để quầy POS, Admin, Quản lý kệ và Nông trại nhận ngay
             Map<String, Object> wsPayload = new LinkedHashMap<>();
             wsPayload.put("batchCode", batchCode);
             wsPayload.put("serialCode", serialCode);
@@ -1629,17 +3511,149 @@ public class SupplyChainWorkflowController {
             wsPayload.put("isSoldOut", allSoldHolder[0]);
             wsPayload.put("timestamp", Instant.now().toString());
             messagingTemplate.convertAndSend("/topic/batch-status", wsPayload);
-        } else {
-            // Đẩy cảnh báo gian lận QR / hàng thu hồi lên WebSocket
-            messagingTemplate.convertAndSend("/topic/pos-alerts", posResult);
-        }
 
-        return ResponseEntity.status(httpStatus).body(posResult);
+            return ResponseEntity.status(200).body(posResult);
+        } finally {
+            redisService.releasePosCheckoutLock(serialCode);
+        }
     }
 
-    // Phase 6: Consumer Traceability & Neo4j Emergency Recall
+    @GetMapping("/pos/receipts")
+    public ResponseEntity<List<Map<String, Object>>> getPosReceipts() {
+        List<OrderItem> items = orderItemRepository.findAll();
+        Map<String, FoodBatchDocument> batchMap = blockchainService.findAllBatches().stream()
+                .filter(b -> b.getBatchCode() != null)
+                .collect(Collectors.toMap(b -> b.getBatchCode().toUpperCase(), b -> b, (a, b) -> a));
+        List<Map<String, Object>> result = items.stream()
+                .sorted(Comparator.comparing(OrderItem::getSoldAt, Comparator.nullsLast(Comparator.reverseOrder())))
+                .limit(50)
+                .map(o -> {
+                    FoodBatchDocument batch = o.getBatchCode() != null
+                            ? batchMap.get(o.getBatchCode().toUpperCase())
+                            : null;
+                    if (batch != null) {
+                        if (batch.getShelfAllocation() != null && batch.getShelfAllocation().get("shelf_name") != null) {
+                            o.setShelfSection(String.valueOf(batch.getShelfAllocation().get("shelf_name")));
+                        }
+                        Object remObj = batch.getShelfAllocation() != null
+                                ? batch.getShelfAllocation().get("remaining_hours")
+                                : null;
+                        if (remObj == null && batch.getQcInspection() != null) {
+                            remObj = batch.getQcInspection().get("remainingShelfLifeHours");
+                        }
+                        if (remObj instanceof Number rn) {
+                            o.setRemainingShelfLifeHours(rn.doubleValue());
+                        }
+                    }
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", o.getItemId());
+                    m.put("serialCode", o.getSerialCode());
+                    m.put("batchCode", o.getBatchCode());
+                    m.put("categoryCode", o.getCategoryCode());
+                    m.put("productName", o.getProductName());
+                    m.put("weightKg", o.getWeightKg());
+                    m.put("priceVnd", o.getPrice());
+                    m.put("finalPrice", o.getPrice());
+                    m.put("status", o.getStatus());
+                    m.put("cashierId", o.getCashierId());
+                    m.put("soldAt", o.getSoldAt() != null ? o.getSoldAt().toString() : null);
+                    m.put("shelfSection", o.getShelfSection());
+                    m.put("remainingShelfLifeHours", o.getRemainingShelfLifeHours());
+                    return m;
+                })
+                .collect(Collectors.toList());
+        return ResponseEntity.ok(result);
+    }
+
+    private boolean canAccessConsumerHistory(String targetUsername) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || "anonymousUser".equalsIgnoreCase(auth.getName())) {
+            return false;
+        }
+        boolean isAdmin = auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
+        return isAdmin || (targetUsername != null && targetUsername.trim().equalsIgnoreCase(auth.getName()));
+    }
+
+    @GetMapping("/consumer/history/{username}")
+    public ResponseEntity<Map<String, Object>> getConsumerHistory(@PathVariable String username) {
+        if (!canAccessConsumerHistory(username)) {
+            return ResponseEntity.status(403).body(Map.of("error", "FORBIDDEN_RBAC"));
+        }
+        List<Map<String, Object>> rawItems = blockchainService.getConsumerHistory(username);
+        List<Map<String, Object>> enriched = new ArrayList<>();
+        for (Map<String, Object> item : rawItems) {
+            Map<String, Object> copy = new LinkedHashMap<>(item);
+            String bCode = String.valueOf(copy.getOrDefault("batchCode", "")).trim();
+            if (!bCode.isEmpty()) {
+                blockchainService.findBatchByCode(bCode).ifPresent(b -> {
+                    copy.put("status", b.getStatus());
+                    copy.put("productName", b.getProductName());
+                    copy.put("farmName", b.getFarmName());
+                    copy.put("unitPrice", b.getUnitPrice());
+                    boolean isRec = b.getStatus() != null && (b.getStatus().toUpperCase().contains("RECALL")
+                            || "QC_REJECTED".equalsIgnoreCase(b.getStatus()));
+                    copy.put("emergencyRecalled", isRec);
+                });
+            }
+            enriched.add(copy);
+        }
+        return ResponseEntity.ok(Map.of(
+                "username", username,
+                "points", enriched.size() * 10,
+                "items", enriched,
+                "history", enriched));
+    }
+
+    @PostMapping("/consumer/history/{username}")
+    public ResponseEntity<Map<String, Object>> saveConsumerHistory(@PathVariable String username,
+            @RequestBody Map<String, Object> record) {
+        if (!canAccessConsumerHistory(username)) {
+            return ResponseEntity.status(403).body(Map.of("error", "FORBIDDEN_RBAC"));
+        }
+        String bCode = safeTrimFirst(record, "", "batchCode", "scannedCode");
+        if (bCode.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "BATCH_CODE_REQUIRED",
+                    "message", "Vui lòng cung cấp mã lô hàng hoặc mã QR hợp lệ để lưu vào Sổ tay!"));
+        }
+        Optional<FoodBatchDocument> found = blockchainService.findBatchByQrOrSerial(bCode);
+        if (found.isEmpty()) {
+            return ResponseEntity.status(404).body(Map.of(
+                    "error", "BATCH_NOT_FOUND",
+                    "message", "Không tìm thấy mã sản phẩm/lô hàng '" + bCode + "' trong hệ thống!"));
+        }
+        String bSt = found.get().getStatus() != null ? found.get().getStatus().trim().toUpperCase() : "";
+        if (!"ON_SHELF".equals(bSt) && !"SOLD".equals(bSt)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "BATCH_NOT_ELIGIBLE_FOR_BOOKMARK",
+                    "message", "Lô hàng " + found.get().getBatchCode() + " đang ở trạng thái " + formatStatusVi(bSt)
+                            + ", không thể lưu vào sổ tay tích điểm người tiêu dùng!"));
+        }
+        return ResponseEntity.ok(blockchainService.saveConsumerHistoryItem(username, record));
+    }
+
+    @DeleteMapping("/consumer/history/{username}/{batchCode}")
+    public ResponseEntity<Map<String, Object>> removeConsumerHistoryItem(@PathVariable String username,
+            @PathVariable String batchCode) {
+        if (!canAccessConsumerHistory(username)) {
+            return ResponseEntity.status(403).body(Map.of("error", "FORBIDDEN_RBAC"));
+        }
+        return ResponseEntity.ok(blockchainService.removeConsumerHistoryItem(username, batchCode));
+    }
+
+    @DeleteMapping("/consumer/history/{username}")
+    public ResponseEntity<Map<String, Object>> clearConsumerHistory(@PathVariable String username) {
+        if (!canAccessConsumerHistory(username)) {
+            return ResponseEntity.status(403).body(Map.of("error", "FORBIDDEN_RBAC"));
+        }
+        return ResponseEntity.ok(blockchainService.clearConsumerHistory(username));
+    }
+
     @GetMapping("/trace/{code}")
-    public ResponseEntity<?> traceProductByQrOrSerial(@PathVariable String code, HttpServletRequest request) {
+    public ResponseEntity<?> traceProductByQrOrSerial(@PathVariable String code,
+            @RequestParam(value = "readonly", required = false) Boolean readonly,
+            HttpServletRequest request) {
         Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByQrOrSerial(code);
         if (batchOpt.isEmpty()) {
             return ResponseEntity.status(404).body(Map.of(
@@ -1650,63 +3664,129 @@ public class SupplyChainWorkflowController {
 
         FoodBatchDocument batch = batchOpt.get();
         String batchCode = batch.getBatchCode();
-        StorageProfile profile = profileRepository.findById(batch.getCategory()).orElse(null);
+        String batchStUpper = batch.getStatus() != null ? batch.getStatus().toUpperCase() : "";
+
+        Authentication traceAuth = SecurityContextHolder.getContext().getAuthentication();
+        boolean hasEnterpriseRole = isAuthenticated(traceAuth) && (isAdmin(traceAuth)
+                || hasRole(traceAuth, "PRODUCER") || hasRole(traceAuth, "LOGISTICS_DRIVER")
+                || hasRole(traceAuth, "QC_INSPECTOR") || hasRole(traceAuth, "SHELF_OPERATOR")
+                || hasRole(traceAuth, "CASHIER"));
+        boolean isPublicVisible = "ON_SHELF".equals(batchStUpper) || "SOLD".equals(batchStUpper)
+                || batchStUpper.contains("RECALL") || "QC_REJECTED".equals(batchStUpper);
+        if (!hasEnterpriseRole && !isPublicVisible) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "found", false,
+                    "code", code,
+                    "error", "BATCH_NOT_PUBLIC_YET",
+                    "message", "Sản phẩm thuộc lô nội bộ chưa xuất bán ra quầy siêu thị!"));
+        }
+
+        StorageProfile profile = profileRepository
+                .findById(MqttIngestionService.normalizeCategoryAlias(batch.getCategory())).orElse(null);
         List<SensorTelemetryDto> telemetry = cassandraService.getTelemetryByBatch(batchCode);
         Map<String, Object> aiEval = aiService.evaluateBatchFreshnessAndTti(batchCode, profile, telemetry);
         List<BlockchainBlock> chain = blockchainService.getChainByBatch(batchCode);
         Map<String, Object> chainVerify = blockchainService.verifyChainIntegrity(batchCode);
 
-        Optional<FoodBatchDocument.ItemQrSerial> itemOpt = blockchainService.findItemSerial(code);
-        boolean isSold = redisService.isSerialSold(code);
-        boolean isRecalled = redisService.isSerialRecalled(code) || "RECALLED".equalsIgnoreCase(batch.getStatus());
+        Optional<FoodBatchDocument.ItemQrSerial> itemOpt = batch.getItemQrSerials() != null
+                ? batch.getItemQrSerials().stream()
+                        .filter(it -> code.equalsIgnoreCase(it.getSerialCode()))
+                        .findFirst()
+                : Optional.empty();
+        boolean isSold = redisService.isSerialSold(code)
+                || itemOpt.map(it -> {
+                    String ist = it.getStatus() != null ? it.getStatus().toUpperCase() : "";
+                    return ist.contains("SOLD") || ist.contains("VOID");
+                }).orElse(false)
+                || orderItemRepository.findBySerialCode(code)
+                        .map(oi -> oi.getStatus() != null && (oi.getStatus().toUpperCase().contains("SOLD")
+                                || oi.getStatus().toUpperCase().contains("VOID")))
+                        .orElse(false);
+        boolean isRecalled = redisService.isSerialRecalled(code)
+                || batchStUpper.contains("RECALL")
+                || "QC_REJECTED".equals(batchStUpper)
+                || itemOpt.map(it -> {
+                    String ist = it.getStatus() != null ? it.getStatus().toUpperCase() : "";
+                    return ist.contains("RECALL") || ist.contains("BLACKLIST");
+                }).orElse(false);
 
-        // Ghi nhận nhật ký quét mã QR (Scan Audit Log) từ Smartphone hoặc Web
-        String ua = request != null ? request.getHeader("User-Agent") : "";
-        String device = "Trình duyệt Máy tính";
-        if (ua != null) {
-            if (ua.contains("iPhone"))
-                device = "Apple iPhone (iOS Safari)";
-            else if (ua.contains("iPad"))
-                device = "Apple iPad (iPadOS)";
-            else if (ua.contains("Android"))
-                device = "Smartphone Android (Mobile)";
-            else if (ua.contains("Mobile"))
-                device = "Thiết bị Di động";
-            else if (ua.contains("Macintosh"))
-                device = "Apple Mac (macOS)";
-            else if (ua.contains("Windows"))
-                device = "Máy tính Windows";
-        }
-        String clientIp = request != null ? request.getRemoteAddr() : "127.0.0.1";
-        if (request != null && request.getHeader("X-Forwarded-For") != null) {
-            clientIp = request.getHeader("X-Forwarded-For").split(",")[0].trim();
-        }
-
-        int scanCount = 1;
+        boolean shouldRecordScan = !Boolean.TRUE.equals(readonly) && !hasEnterpriseRole;
+        int scanCount;
         if (itemOpt.isPresent()) {
             FoodBatchDocument.ItemQrSerial itm = itemOpt.get();
-            itm.setScanCount(itm.getScanCount() + 1);
-            itm.setLastScannedAt(Instant.now());
+            if (shouldRecordScan) {
+                itm.setScanCount(itm.getScanCount() + 1);
+                itm.setLastScannedAt(Instant.now());
+            }
             scanCount = itm.getScanCount();
         } else {
             Object currentBCount = batch.getDynamicAttributes().get("batchScanCount");
-            int bCount = (currentBCount instanceof Number n ? n.intValue() : 0) + 1;
-            batch.getDynamicAttributes().put("batchScanCount", bCount);
-            scanCount = bCount;
+            int curVal = currentBCount instanceof Number n ? n.intValue() : 0;
+            if (shouldRecordScan) {
+                curVal++;
+                batch.getDynamicAttributes().put("batchScanCount", curVal);
+            }
+            scanCount = curVal;
         }
 
-        Map<String, Object> scanRecord = new LinkedHashMap<>();
-        scanRecord.put("scannedCode", code);
-        scanRecord.put("batchCode", batchCode);
-        scanRecord.put("timestamp", Instant.now().toString());
-        scanRecord.put("clientIp", clientIp);
-        scanRecord.put("device", device);
-        scanRecord.put("scanCount", scanCount);
-        scanRecord.put("statusAtScan",
-                isSold ? "SEAL_VOID" : (itemOpt.isPresent() ? itemOpt.get().getStatus() : "ACTIVE"));
-        scanRecord.put("isWarning", isSold);
-        batch.getScanHistory().add(0, scanRecord);
-        blockchainService.saveFoodBatch(batch);
+        if (shouldRecordScan) {
+            String ua = request != null ? request.getHeader("User-Agent") : "";
+            String device = "Trình duyệt Máy tính";
+            if (ua != null) {
+                if (ua.contains("iPhone")) device = "Apple iPhone (iOS Safari)";
+                else if (ua.contains("iPad")) device = "Apple iPad (iPadOS)";
+                else if (ua.contains("Android")) device = "Smartphone Android (Mobile)";
+                else if (ua.contains("Mobile")) device = "Thiết bị Di động";
+                else if (ua.contains("Macintosh")) device = "Apple Mac (macOS)";
+                else if (ua.contains("Windows")) device = "Máy tính Windows";
+            }
+            String clientIp = request != null ? request.getRemoteAddr() : "127.0.0.1";
+            if (request != null && request.getHeader("X-Forwarded-For") != null) {
+                clientIp = request.getHeader("X-Forwarded-For").split(",")[0].trim();
+            }
+
+            Map<String, Object> scanRecord = new LinkedHashMap<>();
+            scanRecord.put("scannedCode", code);
+            scanRecord.put("batchCode", batchCode);
+            scanRecord.put("timestamp", Instant.now().toString());
+            scanRecord.put("clientIp", clientIp);
+            scanRecord.put("device", device);
+            scanRecord.put("scanCount", scanCount);
+            scanRecord.put("statusAtScan",
+                    isSold ? "SEAL_VOID" : (itemOpt.isPresent() ? itemOpt.get().getStatus() : "ACTIVE"));
+            scanRecord.put("isWarning", isSold);
+            batch.getScanHistory().add(0, scanRecord);
+            if (batch.getScanHistory().size() > 100) {
+                batch.setScanHistory(new ArrayList<>(batch.getScanHistory().subList(0, 100)));
+            }
+            blockchainService.saveFoodBatch(batch);
+        }
+
+        List<SensorTelemetryDto> chronologicalTelemetry = new ArrayList<>(telemetry);
+        chronologicalTelemetry.sort(Comparator.comparing(SensorTelemetryDto::getTimestamp,
+                Comparator.nullsLast(Comparator.naturalOrder())));
+        int totalTelemetry = chronologicalTelemetry.size();
+        List<SensorTelemetryDto> sampledTelemetry;
+        if (totalTelemetry <= 120) {
+            sampledTelemetry = chronologicalTelemetry;
+        } else {
+            Set<Integer> keepIdx = new TreeSet<>();
+            keepIdx.add(0);
+            keepIdx.add(totalTelemetry - 1);
+            int targetUniform = 96;
+            for (int k = 1; k < targetUniform - 1; k++) {
+                keepIdx.add((int) Math.round((k * 1.0 * (totalTelemetry - 1)) / (targetUniform - 1)));
+            }
+            for (int i = 0; i < totalTelemetry && keepIdx.size() < 120; i++) {
+                if (Boolean.TRUE.equals(chronologicalTelemetry.get(i).getIsBreached())) {
+                    keepIdx.add(i);
+                }
+            }
+            sampledTelemetry = new ArrayList<>(keepIdx.size());
+            for (Integer idx : keepIdx) {
+                sampledTelemetry.add(chronologicalTelemetry.get(idx));
+            }
+        }
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("found", true);
@@ -1720,9 +3800,11 @@ public class SupplyChainWorkflowController {
         res.put("batch", batch);
         res.put("storageProfile", profile);
         res.put("aiFreshnessEvaluation", aiEval);
-        res.put("coldChainTelemetry", telemetry.stream().limit(30).collect(Collectors.toList()));
+        res.put("totalTelemetryCount", totalTelemetry);
+        res.put("coldChainTelemetry", sampledTelemetry);
         res.put("blockchainLedger", chain);
         res.put("blockchainVerification", chainVerify);
+        res.put("neo4jGraph", neo4jService.getBatchLineageSubgraph(batchCode));
         return ResponseEntity.ok(res);
     }
 
@@ -1736,51 +3818,88 @@ public class SupplyChainWorkflowController {
 
     @PostMapping({ "/recall", "/admin/recall" })
     public ResponseEntity<?> triggerEmergencyRecallNeo4j(@RequestBody Map<String, String> body) {
-        String batchCode = body.getOrDefault("batchCode", "LOT-FISH-2026-001");
-        String reason = body.getOrDefault("reason",
-                "Phát hiện vi phạm chuỗi lạnh / Cảnh báo An toàn Thực phẩm khẩn cấp");
-        String actorName = body.getOrDefault("actorName",
-                body.getOrDefault("inspector", "Trung Tâm Kiểm Soát An Toàn Thực Phẩm (Admin/QC)")).trim();
-        if (actorName.isEmpty()) {
-            actorName = "Trung Tâm Kiểm Soát An Toàn Thực Phẩm (Admin/QC)";
+        String batchCode = safeTrim(body, "batchCode");
+        if (batchCode.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "BATCH_CODE_REQUIRED",
+                    "message", "Vui lòng cung cấp mã lô hàng cần thu hồi khẩn cấp!"));
         }
+        Optional<FoodBatchDocument> batchOpt = blockchainService.findBatchByCode(batchCode);
+        if (batchOpt.isEmpty()) {
+            return ResponseEntity.status(404).body(Map.of(
+                    "error", "BATCH_NOT_FOUND",
+                    "message", "Không tìm thấy lô hàng " + batchCode + " trong hệ thống để phát lệnh thu hồi!"));
+        }
+        FoodBatchDocument b = batchOpt.get();
+        String existingSt = b.getStatus() != null ? b.getStatus().trim().toUpperCase() : "";
+        if ("RECALLED".equals(existingSt) || "RECALLED_BLACKLISTED".equals(existingSt)) {
+            return ResponseEntity.status(409).body(Map.of(
+                    "error", "ALREADY_RECALLED",
+                    "batchCode", batchCode,
+                    "message", "Lô hàng " + batchCode + " đã được thu hồi trước đó!"));
+        }
+        String reason = safeTrim(body, "reason",
+                "Phát hiện vi phạm chuỗi lạnh / Cảnh báo An toàn Thực phẩm khẩn cấp");
+        Authentication recallAuth = SecurityContextHolder.getContext().getAuthentication();
+        String actorName = safeTrimFirst(body,
+                isAuthenticated(recallAuth) ? recallAuth.getName() : "Trung Tâm Kiểm Soát An Toàn Thực Phẩm (Admin/QC)",
+                "actorName", "inspector");
+        String actorRole = resolveCallerRole(recallAuth, "ADMIN");
 
         Map<String, Object> neo4jRecallReport = neo4jService.executeEmergencyRecall(batchCode, reason);
 
         @SuppressWarnings("unchecked")
-        List<String> serials = (List<String>) neo4jRecallReport.getOrDefault("affectedItemSerials",
-                Collections.emptyList());
+        List<String> serials = new ArrayList<>((List<String>) neo4jRecallReport.getOrDefault("affectedItemSerials",
+                Collections.emptyList()));
 
-        blockchainService.findBatchByCode(batchCode).ifPresent(b -> {
-            b.setStatus("RECALLED");
-            if (b.getDynamicAttributes() == null) {
-                b.setDynamicAttributes(new LinkedHashMap<>());
+        b.setStatus("RECALLED");
+        if (b.getDynamicAttributes() == null) {
+            b.setDynamicAttributes(new LinkedHashMap<>());
+        }
+        b.getDynamicAttributes().put("recall_reason", reason);
+        if (b.getTransportJourney() != null) {
+            b.getTransportJourney().put("status", "RECALLED");
+        }
+        for (FoodBatchDocument.ItemQrSerial item : b.getItemQrSerials()) {
+            item.setStatus("RECALLED_BLACKLISTED");
+            if (!serials.contains(item.getSerialCode())) {
+                serials.add(item.getSerialCode());
             }
-            b.getDynamicAttributes().put("recall_reason", reason);
-            for (FoodBatchDocument.ItemQrSerial item : b.getItemQrSerials()) {
-                item.setStatus("RECALLED_BLACKLISTED");
-                if (!serials.contains(item.getSerialCode())) {
-                    serials.add(item.getSerialCode());
-                }
-            }
-            blockchainService.saveFoodBatch(b);
-        });
+        }
+        blockchainService.saveFoodBatch(b);
+        redisService.removeFromFefoQueue(b.getCategory(), b.getBatchCode());
+        try {
+            String devId = MqttIngestionService.deriveDeviceId(
+                    safeTrim(b.getTransportJourney(), "iot_device_id"),
+                    safeTrim(b.getTransportJourney(), "vehicle_plate"),
+                    batchCode);
+            mqttService.resetEsp32ToStandby(devId, batchCode);
+        } catch (Exception ignored) {
+        }
 
-        // Đưa toàn bộ mã QR của lô hàng vào Redis Blacklist Set
-        // `recall:blacklisted_qrs`
+        for (OrderItem oi : orderItemRepository.findByBatchCode(batchCode)) {
+            oi.setStatus("RECALLED_BLACKLISTED");
+            orderItemRepository.save(oi);
+        }
+        blockchainService.removeDriverTripByBatchCode(batchCode);
+
         redisService.blacklistRecalledSerials(batchCode, serials);
 
         BlockchainBlock recallBlock = blockchainService.mintBlock(
                 batchCode,
                 "EMERGENCY_RECALL_ISSUED",
                 actorName,
-                "ADMIN",
+                actorRole,
                 Map.of("reason", reason, "blacklistedItemCount", serials.size(), "neo4jExecTimeSec",
                         neo4jRecallReport.get("executionTimeSeconds")),
                 List.of("RECALL|" + batchCode + "|" + reason));
 
+        double execSec = neo4jRecallReport.get("executionTimeSeconds") instanceof Number n ? n.doubleValue() : 0.0;
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("status", "EMERGENCY_RECALL_COMPLETED");
+        response.put("executionTimeSeconds", execSec);
+        response.put("executionTimeMs", Math.round(execSec * 1000.0 * 100.0) / 100.0);
+        response.put("affectedStores", neo4jRecallReport.get("affectedSupermarkets"));
         response.put("neo4jRecallReport", neo4jRecallReport);
         response.put("redisBlacklistedSerials", serials);
         response.put("block", recallBlock);
@@ -1790,8 +3909,6 @@ public class SupplyChainWorkflowController {
                 "breachType", "EMERGENCY_RECALL (" + reason + ")",
                 "timestamp", Instant.now().toString()));
 
-        // Phát sự kiện đồng bộ toàn hệ thống qua WebSocket để mọi trang (Admin, Shelf,
-        // POS, Consumer) lập tức khóa hàng thu hồi
         messagingTemplate.convertAndSend("/topic/batch-status", Map.of(
                 "batchCode", batchCode,
                 "status", "RECALLED",
@@ -1802,56 +3919,89 @@ public class SupplyChainWorkflowController {
         return ResponseEntity.ok(response);
     }
 
-    // Polyglot Overview & Metric APIs
     @GetMapping("/nosql/overview")
     public ResponseEntity<Map<String, Object>> getPolyglotNoSqlOverview() {
         Map<String, Object> res = new LinkedHashMap<>();
 
-        // 1. MySQL Relational (Config & RBAC)
-        res.put("mysql", Map.of(
-                "engine", "MySQL 8.0 Relational DB (ACID)",
-                "host", "jdbc:mysql://" + mysqlHost + ":3306/supermarket_db",
-                "tables", List.of("roles", "users", "storage_profiles", "order_items"),
-                "rolesCount", roleRepository.count(),
-                "usersCount", userRepository.count(),
-                "storageProfilesCount", profileRepository.count(),
-                "profiles", profileRepository.findAll()));
+        boolean mysqlLive = false;
+        String dbProduct = "H2 Embedded";
+        try (Connection conn = dataSource.getConnection()) {
+            dbProduct = conn.getMetaData().getDatabaseProductName();
+            mysqlLive = dbProduct != null && dbProduct.toLowerCase().contains("mysql");
+        } catch (Exception ignored) {
+        }
 
-        // 2. MongoDB Document Store (Polymorphic Batches & Blockchain Ledger)
-        res.put("mongodb", Map.of(
-                "engine", "MongoDB 6.0 Document Store (BSON Schema-less)",
-                "uri", "mongodb://" + mongoHost + ":27017/supermarket_mongo",
-                "collections", List.of("food_batches", "blockchain_ledger"),
-                "foodBatchesCount", blockchainService.findAllBatches().size(),
-                "blockchainBlocksCount", blockchainService.getAllBlocks().size(),
-                "recentBlocks", blockchainService.getAllBlocks().stream()
-                        .sorted(Comparator.comparing(BlockchainBlock::getTimestamp).reversed())
-                        .limit(8)
-                        .collect(Collectors.toList())));
+        Map<String, Object> mysqlOverview = new LinkedHashMap<>();
+        mysqlOverview.put("liveConnected", mysqlLive);
+        mysqlOverview.put("mode", mysqlLive ? "LIVE" : "H2_FALLBACK");
+        mysqlOverview.put("databaseProduct", dbProduct);
+        mysqlOverview.put("engine", mysqlLive ? "MySQL 8.0 Relational DB (ACID)" : "H2 MySQL-Mode Fallback");
+        mysqlOverview.put("host", "jdbc:mysql://" + mysqlHost + ":" + mysqlPort + "/" + mysqlDatabase);
+        mysqlOverview.put("tables", List.of("roles", "users", "storage_profiles", "order_items"));
+        mysqlOverview.put("rolesCount", roleRepository.count());
+        mysqlOverview.put("usersCount", userRepository.count());
+        mysqlOverview.put("storageProfilesCount", profileRepository.count());
+        mysqlOverview.put("orderItemsCount", orderItemRepository.count());
+        mysqlOverview.put("profiles", profileRepository.findAll());
+        res.put("mysql", mysqlOverview);
 
-        // 3. Redis In-Memory Data Structure Store (Hash, Sorted Set, Set, Redlock)
-        res.put("redis", Map.of(
-                "engine", "Redis 7.2 In-Memory (Hash + ZSET FEFO + Set + Redlock NX EX)",
-                "endpoint", redisHost + ":6379",
-                "profileHashesCount", redisService.getAllProfileHashes().size(),
-                "fefoQueues", redisService.getAllFefoQueues(),
-                "posSoldQrCount", redisService.getPosSoldQrSet().size(),
-                "posSoldQrs", redisService.getPosSoldQrSet(),
-                "recalledBlacklistCount", redisService.getRecalledBlacklistQrSet().size(),
-                "recalledBlacklistedQrs", redisService.getRecalledBlacklistQrSet(),
-                "recentCommands", redisService.getRecentRedisCommands()));
+        boolean mongoLive = blockchainService.isLiveConnected();
+        Map<String, Object> mongoOverview = new LinkedHashMap<>();
+        mongoOverview.put("liveConnected", mongoLive);
+        mongoOverview.put("mode", mongoLive ? "LIVE" : "IN_MEMORY_FALLBACK");
+        mongoOverview.put("databaseProduct", "MongoDB 6.0");
+        if (blockchainService.getLastMongoError() != null) {
+            mongoOverview.put("error", blockchainService.getLastMongoError());
+        }
+        mongoOverview.put("engine", "MongoDB 6.0 Document Store (BSON Schema-less)");
+        mongoOverview.put("uri", "mongodb://" + mongoHost + ":" + mongoPort + "/" + mongoDatabase);
+        mongoOverview.put("collections",
+                List.of("food_batches", "blockchain_ledger", "driver_trips", "consumer_bookmarks", "pki_actor_keys"));
+        mongoOverview.put("foodBatchesCount", blockchainService.findAllBatches().size());
+        mongoOverview.put("blockchainBlocksCount", blockchainService.getAllBlocks().size());
+        mongoOverview.put("recentBlocks", blockchainService.getAllBlocks().stream()
+                .sorted(Comparator.comparing(BlockchainBlock::getTimestamp, Comparator.nullsLast(Comparator.reverseOrder())))
+                .limit(8)
+                .collect(Collectors.toList()));
+        res.put("mongodb", mongoOverview);
 
-        // 4. Apache Cassandra Wide-Column Time-Series Store
+        boolean redisLive = redisService.isLiveConnected();
+        Map<String, Object> redisOverview = new LinkedHashMap<>();
+        redisOverview.put("liveConnected", redisLive);
+        redisOverview.put("mode", redisLive ? "LIVE" : "IN_MEMORY_FALLBACK");
+        redisOverview.put("databaseProduct", "Redis 7.x");
+        redisOverview.put("engine", "Redis 7.2 In-Memory (Hash + ZSET FEFO + Set + Redlock NX EX)");
+        redisOverview.put("endpoint", redisHost + ":" + redisPort);
+        redisOverview.put("profileHashesCount", redisService.getAllProfileHashes().size());
+        redisOverview.put("fefoQueues", buildProfileAwareFefoQueues());
+        redisOverview.put("posSoldQrCount", redisService.getPosSoldQrSet().size());
+        redisOverview.put("posSoldQrs", redisService.getPosSoldQrSet());
+        redisOverview.put("recalledBlacklistCount", redisService.getRecalledBlacklistQrSet().size());
+        redisOverview.put("recalledBlacklistedQrs", redisService.getRecalledBlacklistQrSet());
+        redisOverview.put("recentCommands", redisService.getRecentRedisCommands());
+        res.put("redis", redisOverview);
+
         Map<String, Object> cassandraOverview = new LinkedHashMap<>(cassandraService.getCassandraClusterOverview());
-        cassandraOverview.put("contactPoint", cassandraHost + ":9042");
+        cassandraOverview.put("contactPoint", cassandraHost + ":" + cassandraPort);
         res.put("cassandra", cassandraOverview);
 
-        // 5. Neo4j Graph Database
         Map<String, Object> neo4jOverview = new LinkedHashMap<>(neo4jService.getGraphOverview());
-        neo4jOverview.put("boltUri", "bolt://" + neo4jHost + ":7687");
+        neo4jOverview.put("boltUri", "bolt://" + neo4jHost + ":" + neo4jPort);
         res.put("neo4j", neo4jOverview);
 
         return ResponseEntity.ok(res);
+    }
+
+    private String csvSafe(Object val) {
+        if (val == null) return "\"\"";
+        String s = String.valueOf(val);
+        if (!s.isEmpty()) {
+            char c = s.charAt(0);
+            if (c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r') {
+                s = "'" + s;
+            }
+        }
+        return "\"" + s.replace("\"", "\"\"") + "\"";
     }
 
     @GetMapping("/nosql/export/cassandra")
@@ -1861,17 +4011,23 @@ public class SupplyChainWorkflowController {
         csv.append(
                 "batch_code,year_month,recorded_at,device_id,vehicle_id,category_code,temperature_c,humidity_pct,gas_type,gas_ppm,door_open,relay_cooling,alert_triggered,latitude,longitude\n");
         for (SensorTelemetryDto r : allRows) {
-            String ym = YearMonth.from(r.getTimestamp().atZone(ZoneOffset.UTC)).toString();
-            csv.append(String.format(Locale.US, "%s,%s,%s,%s,%s,%s,%.2f,%.2f,%s,%.2f,%s,%s,\"%s\",%.5f,%.5f\n",
-                    r.getBatchCode(), ym, r.getTimestamp(), r.getDeviceId(), r.getVehicleId(),
-                    r.getCategoryCode(),
-                    r.getTemperature() != null ? r.getTemperature() : 0.0,
-                    r.getHumidity() != null ? r.getHumidity() : 0.0,
-                    r.getGasType(),
-                    r.getGasPpm() != null ? r.getGasPpm() : 0.0,
-                    r.getDoorOpen(), r.getRelayCooling(),
-                    r.getAlertTriggered() != null ? r.getAlertTriggered() : "NORMAL",
-                    r.getLatitude(), r.getLongitude()));
+            Instant ts = r.getTimestamp() != null ? r.getTimestamp() : Instant.now();
+            String ym = YearMonth.from(ts.atZone(ZoneOffset.UTC)).toString();
+            csv.append(csvSafe(r.getBatchCode())).append(',')
+               .append(csvSafe(ym)).append(',')
+               .append(csvSafe(ts)).append(',')
+               .append(csvSafe(r.getDeviceId())).append(',')
+               .append(csvSafe(r.getVehicleId())).append(',')
+               .append(csvSafe(r.getCategoryCode())).append(',')
+               .append(String.format(Locale.US, "%.2f", r.getTemperature() != null ? r.getTemperature() : 0.0)).append(',')
+               .append(String.format(Locale.US, "%.2f", r.getHumidity() != null ? r.getHumidity() : 0.0)).append(',')
+               .append(csvSafe(r.getGasType())).append(',')
+               .append(String.format(Locale.US, "%.2f", r.getGasPpm() != null ? r.getGasPpm() : 0.0)).append(',')
+               .append(r.getDoorOpen()).append(',')
+               .append(r.getRelayCooling()).append(',')
+               .append(csvSafe(r.getAlertTriggered() != null ? r.getAlertTriggered() : "NORMAL")).append(',')
+               .append(String.format(Locale.US, "%.5f", r.getLatitude() != null ? r.getLatitude() : 0.0)).append(',')
+               .append(String.format(Locale.US, "%.5f", r.getLongitude() != null ? r.getLongitude() : 0.0)).append('\n');
         }
         byte[] bytes = csv.toString().getBytes(StandardCharsets.UTF_8);
         return ResponseEntity.ok()
@@ -1884,11 +4040,12 @@ public class SupplyChainWorkflowController {
     public ResponseEntity<Map<String, Object>> exportMongoDbCollectionsJson() {
         Map<String, Object> dump = new LinkedHashMap<>();
         dump.put("exportedAt", Instant.now().toString());
-        dump.put("database", "supermarket_mongo");
+        dump.put("database", mongoDatabase);
         dump.put("food_batches", blockchainService.findAllBatches());
         dump.put("blockchain_ledger", blockchainService.getAllBlocks());
+        dump.put("driver_trips", blockchainService.loadDriverTrips());
         return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"mongodb_supermarket_mongo.json\"")
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"mongodb_" + mongoDatabase + ".json\"")
                 .body(dump);
     }
 }
