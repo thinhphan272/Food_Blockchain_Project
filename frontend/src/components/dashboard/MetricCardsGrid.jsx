@@ -15,9 +15,9 @@ export default function MetricCardsGrid({
   currentGas = null,
   gasStatusText = 'Ổn định',
   maxAllowedGas = 30.0,
-  ttiDisplay = '100.0%',
-  ttiDelta = 'Tối ưu',
-  calculatedTti = 100.0,
+  ttiDisplay = '—',
+  ttiDelta = 'Chờ dữ liệu',
+  calculatedTti = null,
   latestTelemetry = null,
   selectedBatch = null,
   isLive = false,
@@ -29,30 +29,29 @@ export default function MetricCardsGrid({
   const tempNum = hasTemp ? Number(currentTemp) : 0;
   const gasNum = hasGas ? Number(currentGas) : 0;
 
-  const batchWeight =
-    selectedBatch?.total_weight_kg && Number(selectedBatch.total_weight_kg) >= 50
-      ? Number(selectedBatch.total_weight_kg)
-      : selectedBatch?.weight_kg && Number(selectedBatch.weight_kg) >= 50
-      ? Number(selectedBatch.weight_kg)
-      : selectedBatch?.unit_weight_kg
-      ? Number(selectedBatch.unit_weight_kg) * (Number(selectedBatch.unit_count) || 1)
-      : 500.0;
+  const sensorWeight =
+    isLive && latestTelemetry?.weight_kg && Number(latestTelemetry.weight_kg) > 0
+      ? Number(latestTelemetry.weight_kg)
+      : null;
 
-  const displayWeight =
+  const declaredWeight =
     selectedBatch?.total_weight_kg && Number(selectedBatch.total_weight_kg) > 0
       ? Number(selectedBatch.total_weight_kg)
       : selectedBatch?.weight_kg && Number(selectedBatch.weight_kg) > 0
       ? Number(selectedBatch.weight_kg)
-      : (Number(batchWeight) || 500.0);
+      : selectedBatch?.unit_weight_kg && selectedBatch?.unit_count
+      ? Number(selectedBatch.unit_weight_kg) * Number(selectedBatch.unit_count)
+      : 0;
 
-  const safeDisplayWeight = Number(displayWeight) || 500.0;
+  const safeDisplayWeight = Number(declaredWeight || sensorWeight) || 0;
+  const pkgCount = Number(selectedBatch?.package_count || 0);
 
   const metrics = [
     {
       label: isHistorical ? 'Nhiệt độ (TB Hành trình)' : 'Nhiệt độ',
       value: hasTemp ? `${tempNum.toFixed(1)}°C` : '—',
       delta: hasTemp ? tempStatusText : 'Chờ chuyến xe khởi hành',
-      up: !hasTemp || (tempNum >= minAllowedTemp && tempNum <= maxAllowedTemp),
+      up: !hasTemp || minAllowedTemp == null || maxAllowedTemp == null || (tempNum >= minAllowedTemp && tempNum <= maxAllowedTemp),
       icon: Thermometer,
       tint: '#F95716',
     },
@@ -66,17 +65,21 @@ export default function MetricCardsGrid({
     },
     {
       label: 'Độ tươi TTI',
-      value: isLive ? ttiDisplay : '—',
-      delta: isLive ? ttiDelta : 'Chờ chuyến xe khởi hành',
-      up: true,
+      value: isLive && calculatedTti != null ? ttiDisplay : '—',
+      delta: isLive && calculatedTti != null ? ttiDelta : 'Chờ chuyến xe khởi hành',
+      up: !isLive || calculatedTti == null || calculatedTti >= 50,
       icon: Target,
-      tint: !isLive || calculatedTti >= 85 ? '#10B981' : calculatedTti >= 70 ? '#F59E0B' : '#EF4444',
+      tint: !isLive || calculatedTti == null || calculatedTti >= 85 ? '#10B981' : calculatedTti >= 70 ? '#F59E0B' : '#EF4444',
     },
     {
       label: 'Khối lượng hàng hóa',
-      value: `${safeDisplayWeight.toFixed(isLive ? 1 : 0)} kg`,
-      delta: isLive ? 'Tải trọng cân cảm biến' : 'Khối lượng lô hàng khai báo',
-      up: true,
+      value: safeDisplayWeight > 0 ? `${safeDisplayWeight.toFixed(0)} kg` : '—',
+      delta: sensorWeight != null
+        ? `Cảm biến cân: ${sensorWeight.toFixed(1)} kg${pkgCount > 0 ? ` • ${pkgCount} thùng` : ''}`
+        : safeDisplayWeight > 0
+          ? `Khối lượng lô hàng khai báo${pkgCount > 0 ? ` (${pkgCount} thùng)` : ''}`
+          : 'Chưa khai báo tải trọng',
+      up: !isLive || calculatedTti == null || calculatedTti >= 50,
       icon: Box,
       tint: '#06B6D4',
     },
@@ -87,14 +90,11 @@ export default function MetricCardsGrid({
       {metrics.map((m) => (
         <div
           key={m.label}
-          className="rounded-[24px] sm:rounded-[30px] border border-orange-950/5 bg-white p-5 sm:p-6 shadow-[0_8px_30px_rgb(0,0,0,0.04)] dark:border-orange-500/10 dark:bg-[#1C140F]"
+          className="rounded-xl border border-white/75 bg-white/60 p-5 sm:p-6 shadow-[0_6px_28px_rgba(26,20,14,0.05)] backdrop-blur-xl dark:border-orange-500/15 dark:bg-[#1C140F]/70"
         >
           <div className="flex items-center justify-between">
-            <span
-              className="flex h-10 w-10 sm:h-12 sm:w-12 items-center justify-center rounded-2xl"
-              style={{ backgroundColor: `${m.tint}1A`, color: m.tint }}
-            >
-              <m.icon size={22} />
+            <span className="flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-lg bg-orange-950/[0.04] text-[#F95716] dark:bg-white/[0.06] dark:text-[#F95716]">
+              <m.icon size={20} />
             </span>
             <ArrowUpRight size={16} className="text-neutral-300 dark:text-neutral-600" />
           </div>
@@ -102,7 +102,7 @@ export default function MetricCardsGrid({
             {m.label}
           </p>
           <div className="mt-1">
-            <span className="text-[26px] sm:text-[32px] font-black tracking-tight text-[#1A1A1A] dark:text-[#F5F5F5] block truncate">
+            <span className="text-[26px] sm:text-[32px] font-semibold tracking-tight text-[#1A1A1A] dark:text-[#F5F5F5] block truncate">
               {m.value}
             </span>
           </div>
