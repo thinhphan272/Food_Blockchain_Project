@@ -1,8 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, TextInput } from 'react-native';
 import {
   DEFAULT_API_BASE,
   fetchAllBatchesMobile,
+  fetchTelemetryByBatch,
+  fetchStorageProfilesMobile,
+  sendRelayCommandMobile,
   respondToBatchAssignmentMobile,
   startDriverTripMobile,
   completeDriverTripMobile,
@@ -14,39 +17,91 @@ export default function DriverTelemetryCard({
   theme,
   currentUser,
   apiBaseUrl = DEFAULT_API_BASE,
+  jwtToken = '',
 }) {
   const [batches, setBatches] = useState([]);
+  const [profiles, setProfiles] = useState([]);
   const [selectedBatch, setSelectedBatch] = useState(null);
-  const [relayCooling, setRelayCooling] = useState(true);
+  const selectedBatchRef = useRef(null);
+  useEffect(() => {
+    selectedBatchRef.current = selectedBatch;
+  }, [selectedBatch]);
+  const [latestTelemetry, setLatestTelemetry] = useState(null);
+  const [simulatedOffline, setSimulatedOffline] = useState(false);
+  const [relayCooling, setRelayCooling] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
   const [statusMessage, setStatusMessage] = useState('');
   const [showDoorModal, setShowDoorModal] = useState(false);
   const [doorReason, setDoorReason] = useState('');
 
-  const driverFullName = currentUser?.fullName || currentUser?.username || 'Lê Hoàng Nam';
-  const driverPlate = currentUser?.assignedEntity || '49C-567.89';
+  const completionTimerRef = useRef(null);
+  useEffect(() => {
+    return () => {
+      if (completionTimerRef.current) {
+        clearTimeout(completionTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setSimulatedOffline(false);
+  }, [selectedBatch?.batch_code]);
+
+  const extractPlate = (raw) => {
+    const s = String(raw || '').trim();
+    if (!s || s.toUpperCase().includes('CHƯA')) return '';
+    const m = s.match(/\b\d{2}[A-Z]-?\d{3,5}(?:\.\d{2})?\b/i);
+    if (m) return m[0].toUpperCase();
+    return s.replace(/^Xe\s*(?:tải\s*lạnh|đông\s*lạnh|lạnh|tải)?\s*/i, '').trim().toUpperCase();
+  };
+
+  const driverFullName = currentUser?.fullName || currentUser?.username || 'Tài xế xe lạnh';
+  const driverUsername = (currentUser?.username || '').toLowerCase().trim();
+  const rawDriverPlate = extractPlate(currentUser?.assignedEntity);
+  const driverPlate = rawDriverPlate || 'CHƯA GÁN XE';
 
   const loadDriverBatches = async () => {
     try {
-      const all = await fetchAllBatchesMobile(apiBaseUrl);
+      const all = await fetchAllBatchesMobile(apiBaseUrl, jwtToken);
       if (Array.isArray(all)) {
         const myBatches = all.filter((b) => {
           const tj = b.transport_journey || b.transportJourney || {};
+          const assignedUsername = (tj.driver_username || b.driver_username || '').toLowerCase().trim();
           const assignedDriver = (tj.driver_name || b.transport_driver_name || '').toLowerCase();
           const assignedPlate = (tj.vehicle_plate || b.transport_vehicle_plate || '').toUpperCase();
           return (
+            (driverUsername && assignedUsername && assignedUsername === driverUsername) ||
             (driverFullName && assignedDriver.includes(driverFullName.toLowerCase())) ||
-            (driverPlate && assignedPlate.includes(driverPlate.toUpperCase()))
+            (rawDriverPlate && assignedPlate.includes(rawDriverPlate))
           );
         });
         setBatches(myBatches);
-        if (selectedBatch) {
-          const currentMatch = myBatches.find((b) => b.batch_code === selectedBatch.batch_code);
-          setSelectedBatch(currentMatch || null);
+        const curSel = selectedBatchRef.current;
+        if (curSel) {
+          const currentMatch = myBatches.find((b) => b.batch_code === curSel.batch_code);
+          if (currentMatch) {
+            setSelectedBatch(currentMatch);
+          } else if (myBatches.length > 0) {
+            const nextActive = myBatches.find((b) => ['IN_TRANSIT', 'READY_FOR_PICKUP'].includes(String(b.status || '').toUpperCase()));
+            setSelectedBatch(nextActive || myBatches[0]);
+          } else {
+            setSelectedBatch(null);
+          }
+        } else if (myBatches.length > 0) {
+          const nextActive = myBatches.find((b) => ['IN_TRANSIT', 'READY_FOR_PICKUP'].includes(String(b.status || '').toUpperCase()));
+          setSelectedBatch(nextActive || myBatches[0]);
         }
       }
     } catch (e) {}
   };
+
+  useEffect(() => {
+    fetchStorageProfilesMobile(apiBaseUrl)
+      .then((list) => {
+        if (Array.isArray(list)) setProfiles(list);
+      })
+      .catch(() => {});
+  }, [apiBaseUrl]);
 
   useEffect(() => {
     loadDriverBatches();
@@ -54,15 +109,46 @@ export default function DriverTelemetryCard({
     return () => clearInterval(poll);
   }, [currentUser?.username]);
 
+  useEffect(() => {
+    if (!selectedBatch?.batch_code) {
+      setLatestTelemetry(null);
+      return;
+    }
+    let mounted = true;
+    const fetchLiveTel = () => {
+      fetchTelemetryByBatch(apiBaseUrl, selectedBatch.batch_code)
+        .then((rows) => {
+          if (!mounted) return;
+          if (Array.isArray(rows) && rows.length > 0) {
+            setLatestTelemetry(rows[0]);
+            const rState = rows[0].relay_state ?? rows[0].relay_cooling;
+            if (rState !== undefined) setRelayCooling(Boolean(rState));
+          } else {
+            setLatestTelemetry(null);
+          }
+        })
+        .catch(() => {});
+    };
+    fetchLiveTel();
+    const telPoll = setInterval(fetchLiveTel, 3500);
+    return () => {
+      mounted = false;
+      clearInterval(telPoll);
+    };
+  }, [apiBaseUrl, selectedBatch?.batch_code]);
+
   const pendingBatches = batches.filter((b) => b.status === 'ASSIGNED_PENDING');
   const activeOrQueuedBatches = batches.filter((b) =>
     ['READY_FOR_PICKUP', 'IN_TRANSIT'].includes(b.status)
   );
   const runningBatch = batches.find((b) => b.status === 'IN_TRANSIT');
 
-  const isTripStarted = selectedBatch?.status === 'IN_TRANSIT';
-  const isTripCompleted =
-    selectedBatch?.status === 'ARRIVED_AT_STORE' || selectedBatch?.status === 'QC_ACCEPTED';
+  const selStatusUp = String(selectedBatch?.status || '').toUpperCase();
+  const isRecalled = selStatusUp.includes('RECALL') || selStatusUp === 'QC_REJECTED';
+  const isTripStarted = selStatusUp === 'IN_TRANSIT' && !isRecalled;
+  const isTripCompleted = ['ARRIVED_AT_STORE', 'DELIVERED', 'QC_ACCEPTED', 'ON_SHELF', 'SOLD'].includes(
+    selStatusUp
+  ) && !isRecalled;
   const isAtDestination = progressPct >= 100 || isTripCompleted;
 
   const batchTransport = selectedBatch?.transport_journey || selectedBatch?.transportJourney || {};
@@ -70,17 +156,29 @@ export default function DriverTelemetryCard({
   const isLoadingConfirmed = Boolean(batchTransport.loading_confirmed);
   const doorRequestStatus = batchTransport.door_request_status || batchTransport.door_open_request_status || 'NONE';
 
-  // Di chuyển GPS thực tế mượt mà (90 giây toàn trình)
+  const backendEstDur = Number(batchTransport?.estimated_duration_ms || 0);
+  const batchDistKm = Number(batchTransport?.distance_km || 60);
+  const tripDurationMs = backendEstDur > 0
+    ? backendEstDur
+    : Math.max(60000, Math.min(900000, Math.round(batchDistKm * 1500)));
+
   useEffect(() => {
     if (!isTripStarted) {
       setProgressPct(isTripCompleted ? 100 : 0);
       return;
     }
-    const timer = setInterval(() => {
-      setProgressPct((prev) => Math.min(100, +(prev + 100 / 180).toFixed(1)));
-    }, 500);
+    const updateProgress = () => {
+      const depStr = batchTransport?.departed_at || selectedBatch?.departed_at;
+      const depMs = depStr ? Date.parse(depStr) : NaN;
+      if (!Number.isNaN(depMs) && depMs > 0) {
+        const elapsed = Math.max(0, Date.now() - depMs);
+        setProgressPct(Math.min(100, +((elapsed / tripDurationMs) * 100).toFixed(1)));
+      }
+    };
+    updateProgress();
+    const timer = setInterval(updateProgress, 1000);
     return () => clearInterval(timer);
-  }, [isTripStarted, isTripCompleted, selectedBatch?.batch_code]);
+  }, [isTripStarted, isTripCompleted, selectedBatch?.batch_code, batchTransport?.departed_at, tripDurationMs]);
 
   const handleRespondAssignment = async (batchCode, decision) => {
     try {
@@ -88,8 +186,8 @@ export default function DriverTelemetryCard({
         batchCode,
         decision,
         driverName: driverFullName,
-        vehiclePlate: driverPlate,
-      });
+        vehiclePlate: rawDriverPlate,
+      }, jwtToken);
       setStatusMessage(
         decision === 'ACCEPT'
           ? `Đã xác nhận nhận lô ${batchCode} vào hàng đợi!`
@@ -118,9 +216,9 @@ export default function DriverTelemetryCard({
     try {
       await startDriverTripMobile(apiBaseUrl, {
         batchCode: selectedBatch.batch_code,
-        vehiclePlate: driverPlate,
+        vehiclePlate: rawDriverPlate,
         driverName: driverFullName,
-      });
+      }, jwtToken);
       setProgressPct(1);
       setStatusMessage(`Chuyến xe ${driverPlate} chở lô ${selectedBatch.batch_code} đã xuất bến!`);
       loadDriverBatches();
@@ -135,14 +233,15 @@ export default function DriverTelemetryCard({
       const doneCode = selectedBatch.batch_code;
       await completeDriverTripMobile(apiBaseUrl, {
         batchCode: doneCode,
-        supermarketName: batchTransport.destination_store || 'Siêu Thị Co.opmart Quận 7',
+        supermarketName: batchTransport.destination_store || 'Kho Tiếp Nhận Siêu Thị',
         driverName: driverFullName,
-      });
+      }, jwtToken);
       setStatusMessage(
         `✓ Đã bàn giao lô ${doneCode} thành công! Giao diện sẽ giữ 20 giây trước khi chuyển về Chưa chọn lô hàng...`
       );
       loadDriverBatches();
-      setTimeout(() => {
+      if (completionTimerRef.current) clearTimeout(completionTimerRef.current);
+      completionTimerRef.current = setTimeout(() => {
         setSelectedBatch(null);
         setStatusMessage(`Lô ${doneCode} đã hoàn tất bàn giao. Vui lòng chọn lô chờ chạy tiếp theo.`);
       }, 20000);
@@ -157,64 +256,68 @@ export default function DriverTelemetryCard({
       setStatusMessage('Đã đóng cửa thùng xe sau bàn giao! Không thể mở lại cho tới khi chọn lô tiếp theo.');
       return;
     }
-    if (selectedBatch.status === 'READY_FOR_PICKUP') {
-      if (!isDoorOpen) {
-        await openTruckDoorMobile(apiBaseUrl, {
-          batchCode: selectedBatch.batch_code,
-          driverName: driverFullName,
-          vehiclePlate: driverPlate,
-          action: 'OPEN_FOR_LOADING',
-          isAtDestination: false,
-        });
-        setStatusMessage(
-          `Đã mở cửa thùng xe nhận lô ${selectedBatch.batch_code}. Bấm lại nút cửa để xác nhận vận chuyển & đóng cửa thùng!`
-        );
-      } else {
-        await openTruckDoorMobile(apiBaseUrl, {
-          batchCode: selectedBatch.batch_code,
-          driverName: driverFullName,
-          vehiclePlate: driverPlate,
-          action: 'CONFIRM_LOADING_AND_CLOSE',
-          isAtDestination: false,
-        });
-        setStatusMessage(
-          `✓ Đã xác nhận vận chuyển lô ${selectedBatch.batch_code} và đóng kín cửa thùng xe. Sẵn sàng khởi hành!`
-        );
+    try {
+      if (selectedBatch.status === 'READY_FOR_PICKUP') {
+        if (!isDoorOpen) {
+          await openTruckDoorMobile(apiBaseUrl, {
+            batchCode: selectedBatch.batch_code,
+            driverName: driverFullName,
+            vehiclePlate: driverPlate,
+            action: 'OPEN_FOR_LOADING',
+            isAtDestination: false,
+          }, jwtToken);
+          setStatusMessage(
+            `Đã mở cửa thùng xe nhận lô ${selectedBatch.batch_code}. Bấm lại nút cửa để xác nhận vận chuyển & đóng cửa thùng!`
+          );
+        } else {
+          await openTruckDoorMobile(apiBaseUrl, {
+            batchCode: selectedBatch.batch_code,
+            driverName: driverFullName,
+            vehiclePlate: driverPlate,
+            action: 'CONFIRM_LOADING_AND_CLOSE',
+            isAtDestination: false,
+          }, jwtToken);
+          setStatusMessage(
+            `✓ Đã xác nhận vận chuyển lô ${selectedBatch.batch_code} và đóng kín cửa thùng xe. Sẵn sàng khởi hành!`
+          );
+        }
+        loadDriverBatches();
+        return;
       }
-      loadDriverBatches();
-      return;
-    }
-    if (isDoorOpen) {
-      await openTruckDoorMobile(apiBaseUrl, {
-        batchCode: selectedBatch.batch_code,
-        driverName: driverFullName,
-        vehiclePlate: driverPlate,
-        action: 'CLOSE',
-        isAtDestination,
-      });
-      setStatusMessage(`Đã đóng kín cửa thùng xe ${driverPlate}.`);
-      loadDriverBatches();
-      return;
-    }
+      if (isDoorOpen) {
+        await openTruckDoorMobile(apiBaseUrl, {
+          batchCode: selectedBatch.batch_code,
+          driverName: driverFullName,
+          vehiclePlate: driverPlate,
+          action: 'CLOSE',
+          isAtDestination,
+        }, jwtToken);
+        setStatusMessage(`Đã đóng kín cửa thùng xe ${driverPlate}.`);
+        loadDriverBatches();
+        return;
+      }
 
-    if (isAtDestination || doorRequestStatus === 'APPROVED') {
-      await openTruckDoorMobile(apiBaseUrl, {
-        batchCode: selectedBatch.batch_code,
-        driverName: driverFullName,
-        vehiclePlate: driverPlate,
-        action: 'OPEN',
-        isAtDestination,
-      });
-      setStatusMessage(
-        isAtDestination
-          ? `Đã mở cửa thùng xe tại điểm giao để bốc dỡ lô ${selectedBatch.batch_code}.`
-          : `Đã mở cửa thùng xe theo lệnh phê duyệt khẩn cấp của Admin.`
-      );
-      loadDriverBatches();
-      return;
-    }
+      if (isAtDestination || doorRequestStatus === 'APPROVED') {
+        await openTruckDoorMobile(apiBaseUrl, {
+          batchCode: selectedBatch.batch_code,
+          driverName: driverFullName,
+          vehiclePlate: driverPlate,
+          action: 'OPEN',
+          isAtDestination,
+        }, jwtToken);
+        setStatusMessage(
+          isAtDestination
+            ? `Đã mở cửa thùng xe tại điểm giao để bốc dỡ lô ${selectedBatch.batch_code}.`
+            : `Đã mở cửa thùng xe theo lệnh phê duyệt khẩn cấp của Admin.`
+        );
+        loadDriverBatches();
+        return;
+      }
 
-    setShowDoorModal(true);
+      setShowDoorModal(true);
+    } catch (e) {
+      setStatusMessage(e.message || 'Lỗi thao tác cửa thùng xe');
+    }
   };
 
   const handleRequestEmergencyDoor = async () => {
@@ -225,7 +328,7 @@ export default function DriverTelemetryCard({
         driverName: driverFullName,
         vehiclePlate: driverPlate,
         reason: doorReason.trim() || 'Kiểm tra hàng hóa khẩn cấp trên tuyến',
-      });
+      }, jwtToken);
       setShowDoorModal(false);
       setDoorReason('');
       setStatusMessage('Đã gửi yêu cầu xin mở cửa khẩn cấp đến Admin!');
@@ -244,7 +347,8 @@ export default function DriverTelemetryCard({
         vehiclePlate: driverPlate,
         action: 'OPEN',
         isAtDestination: false,
-      });
+        forceOpen: true,
+      }, jwtToken);
       setShowDoorModal(false);
       setStatusMessage(
         'CẢNH BÁO AN NINH: Bạn đã tự ý mở cửa thùng xe khi chưa tới điểm giao! Hệ thống đã báo động lên Admin.'
@@ -255,12 +359,55 @@ export default function DriverTelemetryCard({
     }
   };
 
-  const totalDistanceKm = 308;
-  const remainingKm = Math.max(0, Math.round(totalDistanceKm * (1 - progressPct / 100)));
+  const selectedCategory = String(
+    selectedBatch?.category || selectedBatch?.category_code || ''
+  ).toUpperCase();
+  const matchedProfile = profiles.find(
+    (p) => String(p.categoryCode || '').toUpperCase() === selectedCategory
+  );
+
+  const liveTemp = latestTelemetry?.temperature ?? latestTelemetry?.temp ?? null;
+  const liveGas = latestTelemetry?.gas_value ?? latestTelemetry?.gas_ppm ?? latestTelemetry?.gasPpm ?? null;
+  const gasTypeLabel = matchedProfile?.gasType || 'GAS';
+  const maxGasAllowed = matchedProfile?.maxGas ?? null;
+  const minTempAllowed = matchedProfile?.minTemp ?? null;
+  const maxTempAllowed = matchedProfile?.maxTemp ?? null;
+
+  const totalDistanceKm = Number(batchTransport.distance_km || 0);
+  const remainingKm = totalDistanceKm > 0
+    ? Math.max(0, Math.round(totalDistanceKm * (1 - progressPct / 100)))
+    : null;
+  const routeDisplay =
+    batchTransport.route ||
+    `${selectedBatch?.farm_name || selectedBatch?.farm_origin || 'Kho xuất phát'} ➔ ${batchTransport.destination_store || 'Điểm giao hàng'}`;
+
+  const handleToggleRelayMobile = async () => {
+    if (!isTripStarted) return;
+    const nextCooling = !relayCooling;
+    const action = nextCooling ? 'COOLING_ON' : 'COOLING_OFF';
+    const deviceId = batchTransport.iot_device_id || latestTelemetry?.device_id || '';
+    if (!deviceId) {
+      setStatusMessage('Chưa xác định được thiết bị IoT (device_id) của xe lạnh!');
+      return;
+    }
+    try {
+      await sendRelayCommandMobile(
+        apiBaseUrl,
+        deviceId,
+        action,
+        `Điều khiển lốc lạnh từ Mobile App (${driverFullName})`,
+        jwtToken
+      );
+      setRelayCooling(nextCooling);
+      setStatusMessage(`Đã gửi lệnh ${action} tới thiết bị ${deviceId}!`);
+    } catch (e) {
+      setStatusMessage(`Lỗi gửi lệnh lốc lạnh: ${e.message}`);
+    }
+  };
 
   return (
     <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
-      {/* 1. BIỂN SỐ XE LỚN CHUẨN KINH DOANH VẬN TẢI VIỆT NAM */}
+
       <View style={styles.topRow}>
         <View style={styles.plateContainer}>
           <View style={styles.plateHeader}>
@@ -277,6 +424,8 @@ export default function DriverTelemetryCard({
             <Text style={styles.statusBadgeText}>
               {!selectedBatch
                 ? '○ CHƯA CHỌN LÔ HÀNG'
+                : isRecalled
+                ? '🚨 ĐÃ THU HỒI'
                 : isTripStarted
                 ? '● ĐANG VẬN CHUYỂN'
                 : isTripCompleted
@@ -293,7 +442,6 @@ export default function DriverTelemetryCard({
         </View>
       )}
 
-      {/* DANH SÁCH LÔ HÀNG ADMIN MỚI PHÂN CÔNG CHỜ TÀI XẾ NHẬN / TỪ CHỐI */}
       {pendingBatches.length > 0 && (
         <View style={styles.pendingSection}>
           <Text style={styles.pendingTitle}>
@@ -305,7 +453,7 @@ export default function DriverTelemetryCard({
                 <Text style={styles.pendingCode}>{item.batch_code}</Text>
                 <Text style={[styles.pendingName, { color: theme.text }]}>{item.product_name}</Text>
                 <Text style={[styles.pendingMeta, { color: theme.sub }]}>
-                  {item.weight_kg} kg • {item.farm_origin}
+                  {item.total_weight_kg || item.weight_kg || 0} kg • {item.farm_name || item.farm_origin || 'Chưa cập nhật'}
                 </Text>
               </View>
               <View style={styles.pendingActions}>
@@ -327,7 +475,6 @@ export default function DriverTelemetryCard({
         </View>
       )}
 
-      {/* HÀNG ĐỢI LÔ HÀNG CỦA TÀI XẾ (TỐI ĐA 3 LÔ) */}
       {activeOrQueuedBatches.length > 1 && (
         <View style={styles.queueRow}>
           {activeOrQueuedBatches.map((b) => {
@@ -355,7 +502,6 @@ export default function DriverTelemetryCard({
         </View>
       )}
 
-      {/* 2. THẺ RIÊNG BIỆT: LÔ HÀNG HIỆN TẠI ĐANG CHỞ */}
       <View style={[styles.batchCard, { backgroundColor: theme.accentLight, borderColor: theme.border }]}>
         <View style={styles.batchHeader}>
           <Text style={[styles.batchTag, { color: theme.accent }]}>LÔ HÀNG PHỤ TRÁCH</Text>
@@ -368,24 +514,27 @@ export default function DriverTelemetryCard({
         </Text>
         <Text style={[styles.batchMeta, { color: theme.sub }]}>
           {selectedBatch
-            ? `${selectedBatch.weight_kg} kg • ${selectedBatch.farm_origin}`
+            ? `${selectedBatch.total_weight_kg || selectedBatch.weight_kg || 0} kg • ${selectedBatch.farm_name || selectedBatch.farm_origin || 'Chưa cập nhật'}`
             : 'Chờ Admin điều phối lô hàng'}
         </Text>
       </View>
 
-      {/* 3. TUYẾN ĐƯỜNG VẬN CHUYỂN & CỰ LY ĐỘNG */}
       {selectedBatch && (
         <View style={[styles.routeBox, { backgroundColor: theme.accentLight }]}>
           <Text style={[styles.routeLabel, { color: theme.accent }]}>TUYẾN ĐƯỜNG VẬN CHUYỂN</Text>
           <Text style={[styles.routeName, { color: theme.text }]}>
-            ĐÀ LẠT ➔ BẢO LỘC ➔ TP.HCM
+            {routeDisplay}
           </Text>
 
           <View style={styles.distanceRow}>
             <View style={styles.distanceItem}>
-              <Text style={[styles.distanceLabel, { color: theme.sub }]}>TỔNG CỰ LY</Text>
-              <Text style={[styles.distanceVal, { color: theme.accent }]}>{totalDistanceKm} km</Text>
-              <Text style={[styles.distanceSub, { color: theme.sub }]}>Quốc Lộ 20</Text>
+              <Text style={[styles.distanceLabel, { color: theme.sub }]}>TIẾN ĐỘ HÀNH TRÌNH</Text>
+              <Text style={[styles.distanceVal, { color: theme.accent }]}>
+                {totalDistanceKm > 0 ? `${totalDistanceKm} km` : `${progressPct}%`}
+              </Text>
+              <Text style={[styles.distanceSub, { color: theme.sub }]}>
+                {batchTransport.destination_store || 'Đang đồng bộ điểm đến'}
+              </Text>
             </View>
             <View style={[styles.distanceDivider, { backgroundColor: theme.border }]} />
             <View style={styles.distanceItem}>
@@ -396,7 +545,7 @@ export default function DriverTelemetryCard({
                   { color: isAtDestination ? '#10B981' : theme.text },
                 ]}
               >
-                {remainingKm} km
+                {remainingKm != null ? `${remainingKm} km` : `${Math.max(0, 100 - progressPct).toFixed(0)}%`}
               </Text>
               <Text style={[styles.distanceSub, { color: theme.sub }]}>
                 {isTripCompleted
@@ -412,7 +561,6 @@ export default function DriverTelemetryCard({
         </View>
       )}
 
-      {/* 4. NÚT HÀNH ĐỘNG CỦA TÀI XẾ & CẢM BIẾN CỬA THÙNG XE */}
       {selectedBatch && selectedBatch.status === 'READY_FOR_PICKUP' && (
         <TouchableOpacity
           onPress={handleStartTrip}
@@ -479,11 +627,10 @@ export default function DriverTelemetryCard({
         </View>
       )}
 
-      {/* HỘP THOẠI XÁC NHẬN MỞ CỬA KHI CHƯA TỚI ĐIỂM ĐÍCH */}
       {showDoorModal && (
         <View style={styles.doorModalBox}>
           <Text style={styles.doorModalTitle}>
-            CẢNH BÁO: XE CHƯA TỚI ĐIỂM GIAO HÀNG (CÒN {remainingKm} KM)
+            CẢNH BÁO: XE CHƯA TỚI ĐIỂM GIAO HÀNG ({remainingKm != null ? `CÒN ${remainingKm} KM` : `TIẾN ĐỘ ${Math.round(progressPct)}%`})
           </Text>
           <Text style={styles.doorModalDesc}>
             Mở cửa thùng xe lạnh khi đang di chuyển sẽ làm thất thoát nhiệt lạnh. Vui lòng gửi yêu cầu xin lệnh Admin hoặc xác nhận mở khẩn cấp:
@@ -518,31 +665,42 @@ export default function DriverTelemetryCard({
         </View>
       )}
 
-      {/* 5. CẢM BIẾN NHIỆT ĐỘ & KHÍ BẢO QUẢN (CHỈ HIỆN KHI ĐANG CHẠY) */}
       <View style={styles.metricsRow}>
         <View style={[styles.metricBox, { backgroundColor: theme.accentLight }]}>
           <Text style={[styles.metricLabel, { color: theme.sub }]}>NHIỆT ĐỘ THÙNG</Text>
           <Text style={[styles.metricVal, { color: theme.accent }]}>
-            {isTripStarted ? '9.5°C' : '— °C'}
+            {isTripStarted && liveTemp != null ? `${Number(liveTemp).toFixed(1)}°C` : '— °C'}
           </Text>
           <Text style={styles.metricStatus}>
-            {isTripStarted ? '✓ Đạt chuẩn bảo quản' : 'Chờ xuất bến'}
+            {!isTripStarted
+              ? 'Chờ xuất bến'
+              : liveTemp == null
+              ? 'Đang chờ cảm biến...'
+              : minTempAllowed != null && maxTempAllowed != null
+              ? `Chuẩn: ${minTempAllowed}°C – ${maxTempAllowed}°C`
+              : 'Đang giám sát DHT22'}
           </Text>
         </View>
 
         <View style={[styles.metricBox, { backgroundColor: theme.accentLight }]}>
-          <Text style={[styles.metricLabel, { color: theme.sub }]}>KHÍ SINH HỌC</Text>
+          <Text style={[styles.metricLabel, { color: theme.sub }]}>KHÍ {gasTypeLabel}</Text>
           <Text style={[styles.metricVal, { color: '#10B981' }]}>
-            {isTripStarted ? '8.0 ppm' : '— ppm'}
+            {isTripStarted && liveGas != null ? `${Number(liveGas).toFixed(1)} ppm` : '— ppm'}
           </Text>
           <Text style={styles.metricStatus}>
-            {isTripStarted ? '✓ An toàn <30 ppm' : 'Chờ xuất bến'}
+            {!isTripStarted
+              ? 'Chờ xuất bến'
+              : liveGas == null
+              ? 'Đang chờ cảm biến...'
+              : maxGasAllowed != null && Number(maxGasAllowed) > 0
+              ? `Ngưỡng ≤ ${maxGasAllowed} ppm`
+              : 'Đang giám sát MQ'}
           </Text>
         </View>
       </View>
 
       <TouchableOpacity
-        onPress={() => isTripStarted && setRelayCooling(!relayCooling)}
+        onPress={handleToggleRelayMobile}
         disabled={!isTripStarted}
         style={[
           styles.relayBtn,
@@ -558,6 +716,35 @@ export default function DriverTelemetryCard({
           LỐC LẠNH THERMO KING: {!isTripStarted ? 'CHỜ XUẤT BẾN' : relayCooling ? 'ĐANG BẬT (ON)' : 'TẮT (OFF)'}
         </Text>
       </TouchableOpacity>
+
+      {isTripStarted && (
+        <TouchableOpacity
+          onPress={async () => {
+            const devId = batchTransport.iot_device_id || latestTelemetry?.device_id || '';
+            if (!devId) return;
+            const nextOff = !simulatedOffline;
+            try {
+              await sendRelayCommandMobile(
+                apiBaseUrl,
+                devId,
+                nextOff ? 'SIMULATE_OFFLINE' : 'SIMULATE_ONLINE',
+                'Driver Mobile Offline Test',
+                jwtToken
+              );
+              setSimulatedOffline(nextOff);
+              setStatusMessage(nextOff ? 'Đã chuyển ESP32 sang chế độ mất mạng 4G (Offline Buffer).' : 'Đã khôi phục mạng 4G & xả Offline Buffer!');
+            } catch (e) {
+              setStatusMessage(`Lỗi lệnh Offline: ${e.message}`);
+            }
+          }}
+          style={[styles.relayBtn, { backgroundColor: simulatedOffline ? '#F59E0B' : '#334155' }]}
+          activeOpacity={0.8}
+        >
+          <Text style={styles.relayBtnText}>
+            {simulatedOffline ? 'CHẾ ĐỘ MẤT MẠNG 4G (BẤM ĐỂ KHÔI PHỤC)' : 'MÔ PHỎNG MẤT MẠNG / XẢ FLASH'}
+          </Text>
+        </TouchableOpacity>
+      )}
     </View>
   );
 }
