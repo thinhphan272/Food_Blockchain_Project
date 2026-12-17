@@ -1,11 +1,5 @@
 import React from "react";
 
-/**
- * Momentum Design System — Pure Inline SVG Icon System
- * Standard: viewBox="0 0 24 24", strokeWidth=1.7, strokeLinecap="round", strokeLinejoin="round"
- * No external icon libraries or messy AI icons.
- */
-
 export const Ic = ({ children, size = 20, sw = 1.7, fill = "none", className = "", ...rest }) => (
   <svg
     xmlns="http://www.w3.org/2000/svg"
@@ -387,7 +381,7 @@ export const Flame = (p) => (
 
 export const Lightning = (p) => (
   <Ic {...p}>
-    {/* Geometric 3D Blockchain Cube & Cold Storage Node (Replaces generic lightning bolt) */}
+
     <path d="M12 2.5 20.5 7.5v9L12 21.5l-8.5-5v-9L12 2.5Z" />
     <path d="M12 12 20.5 7.5M12 12v9.5M12 12 3.5 7.5" />
   </Ic>
@@ -395,18 +389,21 @@ export const Lightning = (p) => (
 
 export const AdminBadge = (p) => (
   <Ic {...p}>
-    {/* Security Governance Shield & System Keyhole */}
+
     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
     <circle cx="12" cy="10.5" r="2.2" />
     <path d="M12 12.7v3.3" />
   </Ic>
 );
 
-export const SmartChainCube = (p) => (
-  <Ic {...p}>
-    <path d="M12 2.5 20.5 7.5v9L12 21.5l-8.5-5v-9L12 2.5Z" />
-    <path d="M12 12 20.5 7.5M12 12v9.5M12 12 3.5 7.5" />
-  </Ic>
+export const SmartChainCube = ({ size = 24, className = '', ...rest }) => (
+  <img
+    src="/smartchain-mark.png"
+    alt="SmartChain"
+    style={{ width: size, height: size }}
+    className={`object-contain shrink-0 select-none ${className}`}
+    {...rest}
+  />
 );
 
 export const Sliders = (p) => (
@@ -427,4 +424,26 @@ export const Minimize = (p) => (
   </Ic>
 );
 
+export const Eye = (p) => (
+  <Ic {...p}>
+    <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+    <circle cx="12" cy="12" r="3" />
+  </Ic>
+);
+
+export const EyeOff = (p) => (
+  <Ic {...p}>
+    <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+    <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
+    <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
+    <line x1="2" x2="22" y1="2" y2="22" />
+  </Ic>
+);
+
+export const UserIcon = (p) => (
+  <Ic {...p}>
+    <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+    <circle cx="12" cy="7" r="4" />
+  </Ic>
+);
 

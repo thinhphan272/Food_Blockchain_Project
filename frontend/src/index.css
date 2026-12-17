@@ -4,11 +4,13 @@
 
 @layer base {
   body {
-    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     font-weight: 400;
     color: #1A1A1A;
     background-color: #F6F3F0;
-    letter-spacing: -0.012em;
+    letter-spacing: 0em;
+    line-height: 1.5;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -21,13 +23,13 @@
   }
 
   h1, h2, h3, h4, h5, h6, .font-heading {
-    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-    letter-spacing: -0.025em;
-    font-weight: 700;
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    letter-spacing: -0.015em;
+    font-weight: 600;
   }
 
   code, pre, .font-mono {
-    font-family: 'JetBrains Mono', 'SF Mono', Consolas, monospace;
+    font-family: 'IBM Plex Mono', 'SF Mono', Consolas, monospace;
     font-variant-numeric: tabular-nums;
   }
 
@@ -36,7 +38,7 @@
   }
 }
 
-/* Hide scrollbar for clean horizontal mobile docks */
+
 .scrollbar-none::-webkit-scrollbar {
   display: none;
 }
@@ -49,7 +51,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Momentum Hatching & Heatmap Tokens */
+
 .heat-0 {
   background-color: rgba(249, 87, 22, 0.04);
 }
@@ -86,7 +88,7 @@
   display: inline-block;
 }
 
-/* Clean Custom Scrollbars */
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
