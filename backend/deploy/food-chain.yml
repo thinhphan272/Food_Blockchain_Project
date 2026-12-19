@@ -1,0 +1,118 @@
+---
+- name: Deploy Food Chain backend
+  hosts: all
+  become: true
+  vars:
+    dir: /opt/food-chain/backend
+    mysql_root_password: "{{ lookup('env', 'FOOD_CHAIN_MYSQL_ROOT_PASSWORD') }}"
+    mysql_password: "{{ lookup('env', 'FOOD_CHAIN_MYSQL_PASSWORD') }}"
+    mongo_password: "{{ lookup('env', 'FOOD_CHAIN_MONGO_PASSWORD') }}"
+    redis_password: "{{ lookup('env', 'FOOD_CHAIN_REDIS_PASSWORD') }}"
+    neo4j_password: "{{ lookup('env', 'FOOD_CHAIN_NEO4J_PASSWORD') }}"
+    jwt_secret: "{{ lookup('env', 'FOOD_CHAIN_JWT_SECRET') }}"
+    jwt_expiration_ms: "{{ lookup('env', 'FOOD_CHAIN_JWT_EXPIRATION_MS') | default('86400000', true) }}"
+    google_client_id: "{{ lookup('env', 'FOOD_CHAIN_GOOGLE_CLIENT_ID') | default('', true) }}"
+    mqtt_broker_url: "{{ lookup('env', 'FOOD_CHAIN_MQTT_BROKER_URL') | default('tcp://broker.hivemq.com:1883', true) }}"
+    image_tag: "{{ lookup('env', 'IMAGE_TAG') | default('latest', true) }}"
+    ghcr_pat: "{{ lookup('env', 'GHCR_PAT') }}"
+    ghcr_owner: "{{ lookup('env', 'GHCR_OWNER') }}"
+
+  pre_tasks:
+    - name: Validate required variables
+      ansible.builtin.assert:
+        that:
+          - mysql_root_password | length >= 12
+          - mysql_password | length >= 12
+          - mongo_password | length >= 12
+          - redis_password | length >= 12
+          - neo4j_password | length >= 12
+          - jwt_secret | length >= 32
+          - api_domain | default('') | length > 0
+          - ghcr_pat | length > 0
+          - ghcr_owner | length > 0
+        fail_msg: >-
+          Missing or invalid FOOD_CHAIN_MYSQL_ROOT_PASSWORD, FOOD_CHAIN_MYSQL_PASSWORD,
+          FOOD_CHAIN_MONGO_PASSWORD, FOOD_CHAIN_REDIS_PASSWORD, FOOD_CHAIN_NEO4J_PASSWORD
+          (all >= 12 chars), FOOD_CHAIN_JWT_SECRET (>= 32 chars), api_domain, GHCR_PAT, or GHCR_OWNER.
+
+  tasks:
+    - name: Ensure deploy directory exists
+      ansible.builtin.file:
+        path: "{{ dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Template .env
+      ansible.builtin.template:
+        src: templates/food-chain.env.j2
+        dest: "{{ dir }}/.env"
+        mode: "0600"
+
+    - name: Login to GHCR
+      ansible.builtin.shell: |
+        printf '%s' "$GHCR_PAT" | docker login ghcr.io -u "$GHCR_OWNER" --password-stdin
+      environment:
+        GHCR_PAT: "{{ ghcr_pat }}"
+        GHCR_OWNER: "{{ ghcr_owner }}"
+      no_log: true
+      changed_when: false
+
+    - name: Pull new image from GHCR
+      ansible.builtin.shell: |
+        export GHCR_OWNER="{{ ghcr_owner | lower }}"
+        export IMAGE_TAG="{{ image_tag }}"
+        docker compose pull
+      args:
+        chdir: "{{ dir }}"
+        executable: /bin/bash
+
+    - name: Start stack and wait for healthchecks
+      ansible.builtin.shell: |
+        export GHCR_OWNER="{{ ghcr_owner | lower }}"
+        export IMAGE_TAG="{{ image_tag }}"
+        docker compose up -d --wait --wait-timeout 420
+      args:
+        chdir: "{{ dir }}"
+        executable: /bin/bash
+
+    - name: Wait API (/api/v1/system/health)
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8082/api/v1/system/health
+        status_code: 200
+        return_content: true
+      register: api_health
+      until: api_health.status == 200
+      retries: 30
+      delay: 3
+
+    - name: Verify all 5 databases report live
+      ansible.builtin.assert:
+        that:
+          - api_health.json.status == 'UP'
+          - api_health.json.mysqlLive == true
+          - api_health.json.mongoLive == true
+          - api_health.json.redisLive == true
+          - api_health.json.cassandraLive == true
+          - api_health.json.neo4jLive == true
+        fail_msg: "Health check returned degraded database state: {{ api_health.content }}"
+
+    - name: Prune old images
+      ansible.builtin.command: docker image prune -f
+      changed_when: false
+
+    - name: Ensure backup directory
+      ansible.builtin.file:
+        path: /opt/backups
+        state: directory
+        mode: "0700"
+
+    - name: Backup MySQL and MongoDB daily at 03:00
+      ansible.builtin.cron:
+        name: food-chain-db-backup
+        minute: "0"
+        hour: "3"
+        job: >-
+          bash -c 'set -a && source /opt/food-chain/backend/.env && set +a
+          && docker exec -e MYSQL_PWD="$MYSQL_PASSWORD" food_chain_mysql mysqldump -u "$MYSQL_USER" "$MYSQL_DATABASE" | gzip > /opt/backups/food-chain-mysql-$(date +\%F).sql.gz
+          && docker exec -e MONGO_USER="$MONGO_USER" -e MONGO_PASSWORD="$MONGO_PASSWORD" food_chain_mongodb sh -c "mongodump --username \"\$MONGO_USER\" --password \"\$MONGO_PASSWORD\" --authenticationDatabase admin --archive --gzip" > /opt/backups/food-chain-mongo-$(date +\%F).archive.gz
+          && find /opt/backups -name "food-chain-*" -mtime +7 -delete'

@@ -1,0 +1,161 @@
+services:
+  food_chain_mosquitto:
+    image: eclipse-mosquitto:2.0
+    container_name: food_chain_mosquitto
+    restart: unless-stopped
+    volumes:
+      - ./docker/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./docker/mosquitto/acl.conf:/mosquitto/config/acl.conf:ro
+      - food_chain_mosquitto_data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -t '$$SYS/#' -C 1 -i healthcheck -W 3 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 64m
+    networks: [food_chain_net]
+
+  food_chain_mysql:
+    image: mysql:8.0
+    container_name: food_chain_mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - food_chain_mysql_data:/var/lib/mysql
+      - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u \"$${MYSQL_USER}\" -p\"$${MYSQL_PASSWORD}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    mem_limit: 768m
+    networks: [food_chain_net]
+
+  food_chain_mongodb:
+    image: mongo:6.0
+    container_name: food_chain_mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
+      MONGO_INITDB_DATABASE: ${MONGO_DATABASE}
+    volumes:
+      - food_chain_mongodb_data:/data/db
+      - ./docker/mongo/init-indexes.js:/docker-entrypoint-initdb.d/init-indexes.js:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 512m
+    networks: [food_chain_net]
+
+  food_chain_redis:
+    image: redis:7.0-alpine
+    container_name: food_chain_redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - "${REDIS_PASSWORD}"
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - allkeys-lru
+    volumes:
+      - food_chain_redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"${REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 256m
+    networks: [food_chain_net]
+
+  food_chain_cassandra:
+    image: cassandra:4.1
+    container_name: food_chain_cassandra
+    restart: unless-stopped
+    environment:
+      CASSANDRA_CLUSTER_NAME: SupermarketColdChainCluster
+      CASSANDRA_DC: datacenter1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
+    volumes:
+      - food_chain_cassandra_data:/var/lib/cassandra
+      - ./docker/cassandra/init.cql:/init.cql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'describe cluster' || cqlsh -e 'describe keyspaces' || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 15
+      start_period: 45s
+    mem_limit: 1280m
+    networks: [food_chain_net]
+
+  food_chain_neo4j:
+    image: neo4j:5.15-community
+    container_name: food_chain_neo4j
+    restart: unless-stopped
+    environment:
+      NEO4J_AUTH: "${NEO4J_USER}/${NEO4J_PASSWORD}"
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 256m
+    volumes:
+      - food_chain_neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:7474 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+    mem_limit: 1g
+    networks: [food_chain_net]
+
+  food_chain_backend:
+    image: ghcr.io/${GHCR_OWNER}/food-chain-backend:${IMAGE_TAG:-latest}
+    container_name: food_chain_backend
+    restart: unless-stopped
+    env_file: [.env]
+    ports:
+      - "127.0.0.1:8082:8080"
+    depends_on:
+      food_chain_mosquitto:
+        condition: service_healthy
+      food_chain_mysql:
+        condition: service_healthy
+      food_chain_mongodb:
+        condition: service_healthy
+      food_chain_redis:
+        condition: service_healthy
+      food_chain_cassandra:
+        condition: service_healthy
+      food_chain_neo4j:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/api/v1/system/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 60s
+    mem_limit: 1g
+    networks: [food_chain_net]
+
+volumes:
+  food_chain_mosquitto_data:
+  food_chain_mysql_data:
+  food_chain_mongodb_data:
+  food_chain_redis_data:
+  food_chain_cassandra_data:
+  food_chain_neo4j_data:
+
+networks:
+  food_chain_net:

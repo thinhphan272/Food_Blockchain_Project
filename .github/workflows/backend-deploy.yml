@@ -1,0 +1,77 @@
+name: Food Chain Backend → Oracle
+on:
+  workflow_run:
+    workflows: ["Build & Push Backend Image"]
+    types: [completed]
+  workflow_dispatch:
+
+concurrency:
+  group: food-chain-backend-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SERVER_IP: ${{ vars.SERVER_IP }}
+      IMAGE_TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Prepare SSH (key + known_hosts)
+        env:
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          : "${SERVER_IP:?Variable SERVER_IP is not set}"
+          : "${SSH_KEY:?Secret SSH_PRIVATE_KEY is not set}"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -H "$SERVER_IP" >> ~/.ssh/known_hosts
+
+      - name: Ensure remote deploy directory exists
+        run: |
+          ssh -i ~/.ssh/id_deploy "ubuntu@${SERVER_IP}" \
+            "sudo mkdir -p /opt/food-chain/backend/docker && sudo chown -R ubuntu:ubuntu /opt/food-chain/backend"
+
+      - name: Sync compose and docker configuration
+        run: |
+          rsync -az --delete -e "ssh -i ~/.ssh/id_deploy" \
+            docker/ "ubuntu@${SERVER_IP}:/opt/food-chain/backend/docker/"
+          rsync -az -e "ssh -i ~/.ssh/id_deploy" \
+            backend/docker-compose.yml "ubuntu@${SERVER_IP}:/opt/food-chain/backend/docker-compose.yml"
+
+      - name: Install ansible-core
+        run: pip install --quiet ansible-core
+
+      - name: Lowercase repository owner
+        run: echo "REPO_OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> $GITHUB_ENV
+
+      - name: Run playbook
+        working-directory: backend/deploy
+        env:
+          FOOD_CHAIN_MYSQL_ROOT_PASSWORD: ${{ secrets.FOOD_CHAIN_MYSQL_ROOT_PASSWORD }}
+          FOOD_CHAIN_MYSQL_PASSWORD: ${{ secrets.FOOD_CHAIN_MYSQL_PASSWORD }}
+          FOOD_CHAIN_MONGO_PASSWORD: ${{ secrets.FOOD_CHAIN_MONGO_PASSWORD }}
+          FOOD_CHAIN_REDIS_PASSWORD: ${{ secrets.FOOD_CHAIN_REDIS_PASSWORD }}
+          FOOD_CHAIN_NEO4J_PASSWORD: ${{ secrets.FOOD_CHAIN_NEO4J_PASSWORD }}
+          FOOD_CHAIN_JWT_SECRET: ${{ secrets.FOOD_CHAIN_JWT_SECRET }}
+          FOOD_CHAIN_JWT_EXPIRATION_MS: ${{ vars.FOOD_CHAIN_JWT_EXPIRATION_MS || '86400000' }}
+          FOOD_CHAIN_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          FOOD_CHAIN_MQTT_BROKER_URL: ${{ vars.MQTT_BROKER_URL || 'tcp://broker.hivemq.com:1883' }}
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+          GHCR_OWNER: ${{ env.REPO_OWNER }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: >
+          ansible-playbook -i "${SERVER_IP},"
+          -u ubuntu --private-key ~/.ssh/id_deploy food-chain.yml
+          -e api_domain=${{ vars.API_DOMAIN }}
