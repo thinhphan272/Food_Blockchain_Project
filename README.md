@@ -2,6 +2,23 @@
 
 Enterprise cold-chain food traceability, IoT telemetry monitoring, and immutable provenance platform combining an ESP32 edge node, MQTT streaming, polyglot persistence across five databases, cryptographic hash-chain ledger verification, and multi-role web/mobile portals.
 
+## Live Demo & Demo Accounts
+
+- **Web Portal (Cloudflare Pages):** https://food-chain.pages.dev/
+- **API Documentation (Swagger UI):** https://food-chain.duckdns.org/swagger-ui/index.html
+
+| Role | Username | Password | Description |
+| :--- | :--- | :--- | :--- |
+| `ADMIN` | `admin` | `123` | System administrator & cold-chain operations |
+| `PRODUCER` | `farm_dalat` | `123` | Farm / supplier (Dalat Hasfarm) |
+| `LOGISTICS_DRIVER` | `driver_01` | `123` | Refrigerated truck driver (`49C-567.89`) |
+| `QC_INSPECTOR` | `qc_gate` | `123` | Quality control & receiving gate inspector |
+| `SHELF_OPERATOR` | `shelf_staff` | `123` | Smart shelf FEFO operator |
+| `CASHIER` | `pos_01` | `123` | Retail POS checkout cashier |
+| `CONSUMER` | `customer` | `123` | Public consumer traceability portal |
+
+> Additional seeded producer (`farm_mekong`, `farm_seafood`, ...), driver (`driver_02`–`driver_06`), and QC (`qc_tuduc`) accounts also use password `123`. See `DataInitializerService.java` for the full list.
+
 ## Overview
 
 SmartChain tracks perishable agricultural, seafood, livestock, dairy, frozen, and hot-deli batches from origin harvest through refrigerated transport, quality control (QC) gate inspection, smart shelf FEFO placement, and retail point-of-sale checkout. Public consumers verify provenance and cold-chain integrity by scanning item-level or batch-level QR codes without authentication.
