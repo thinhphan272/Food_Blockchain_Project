@@ -98,7 +98,14 @@
 			<version>1.2.5</version>
 		</dependency>
 
-		<!-- 5. Tiện ích -->
+		<!-- 5. Swagger / OpenAPI 3 Documentation -->
+		<dependency>
+			<groupId>org.springdoc</groupId>
+			<artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+			<version>2.3.0</version>
+		</dependency>
+
+		<!-- 6. Tiện ích -->
 		<dependency>
 			<groupId>org.projectlombok</groupId>
 			<artifactId>lombok</artifactId>

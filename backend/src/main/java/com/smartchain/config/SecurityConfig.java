@@ -43,7 +43,7 @@ public class SecurityConfig {
                 })
             )
             .authorizeHttpRequests(auth -> auth
-
+                .requestMatchers("/swagger-ui/**", "/swagger-ui.html", "/swagger-theme.js", "/v3/api-docs/**").permitAll()
                 .requestMatchers("/error", "/api/v1/auth/login", "/api/v1/auth/register", "/api/v1/auth/google", "/api/v1/auth/roles").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/v1/system/health").permitAll()
                 .requestMatchers("/ws-smartchain/**").permitAll()
